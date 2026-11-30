@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Release](https://img.shields.io/badge/Release-v0.2.3-0ea5e9?style=flat-square&logo=github)](https://github.com/WuDuKangBaZi/ai-token-hud/releases/tag/v0.2.3)
+[![Release](https://img.shields.io/badge/Release-v0.3.0-0ea5e9?style=flat-square&logo=github)](https://github.com/WuDuKangBaZi/ai-token-hud/releases/tag/v0.3.0)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange?style=flat-square&logo=rust)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20Desktop%20%7C%20Windows%2010%2F11-blue?style=flat-square&logo=linux)
 ![GUI](https://img.shields.io/badge/GUI-eframe%20%2F%20egui-purple?style=flat-square)
@@ -14,7 +14,7 @@
 实时监控 Claude Code、Codex、Antigravity、GitHub Copilot、Gemini 等 AI 编程工具的输出流速、当天花费、周期累计与缓存命中率。  
 基于操作系统原生文件事件驱动刷新（Linux `inotify` / Windows `ReadDirectoryChangesW`），空闲时零轮询、0% CPU 占用与极低磁盘 I/O，内存自动修剪至 ~15–30 MB。
 
-[前往 GitHub Releases 下载 v0.2.3 绿色免安装版](https://github.com/WuDuKangBaZi/ai-token-hud/releases/latest)
+[前往 GitHub Releases 下载 v0.3.0 绿色免安装版](https://github.com/WuDuKangBaZi/ai-token-hud/releases/latest)
 
 </div>
 
@@ -36,11 +36,21 @@
   - 中文模式下显示 **速率 (`T/s`)**、**当天**、**全部/本周/本月**、**缓存命中 (`%`)**，并在 `速率` 右侧绘制最近请求 Sparkline 实时速率波形图；支持内联可选双币种副金额。
   - 三种展示模式：**按工具**（仅显示当天活跃使用的工具）、**按模型**（仅显示当天实际调用的模型）、**仅金额**（搭配自由开关周期统计）。
   - 支持 `TOTAL` 统计范围切换（**本周 / 本月 / 全部**）及五方位屏幕停靠预设（**左上角 / 居中 / 右上角 / 左下角 / 右下角**）与边缘磁吸（避让任务栏）；切换模式或范围时自动校准位置，底部停靠时面板与右键菜单自动**向上**展开。
-- **三合一可固定遥测展开面板**：
+- **四合一可固定遥测展开面板**：
   - 默认通过点击右侧展开 / 固定按钮或全局快捷键 `Ctrl+Alt+F` 展开面板（亦可在设置中开启「悬停 HUD 自动展开」），支持拖拽外缘抓手或设置滑块**自定义面板高度（200–720 px）**；展开后横条自动拉伸至与面板同宽，核心指标对称居中并均匀分布分隔线留白。
   - **多周期矩阵**：横向对比各模型在今日、本周、本月、上月、累计五个周期的费用，零磁盘 I/O 增量更新。
   - **今日分布**：展示输入 / 输出 / 缓存读取占比堆叠条、Prompt 缓存省钱总额与工具消耗排行。
-  - **实时请求流**：按时间倒序展示单次请求明细，Tokens 拆分为 **输入 / 输出 / 缓存创建 / 缓存命中** 四列，联动真实生成速率与高额消费标红提醒。
+  - **实时请求流**：按时间倒序展示单次请求明细，Tokens 拆分为 **输入 / 输出 / 缓存创建 / 缓存命中** 四列，展示 **思考强度**（`low` / `medium` / `high` / `xhigh` / `max`），联动真实生成速率与高额消费标红提醒。
+  - **渠道切换**：按已安装工具优先展示各渠道胶囊，点击即可直接切换本地 CLI 配置。
+- **本地渠道切换器（直连配置文件，无代理网关，覆盖 CLI + 桌面端 + 国产全主力）**：
+  - 支持 **9 大主流 AI 工具**：**Claude Code**（`~/.claude/settings.json`）、**OpenAI Codex CLI / Desktop**（`~/.codex/config.toml` + `auth.json`）、**Gemini CLI**（`~/.gemini/.env` + `settings.json`）、**OpenCode CLI / Desktop**（`opencode.json` + `auth.json`）、**Qwen Code（通义千问）**（`~/.qwen/settings.json`）、**Kimi Code（月之暗面）**（`~/.kimi-code/config.toml`）、**iFlow CLI（阿里心流）**（`~/.iflow/settings.json`）、**CodeBuddy / WorkBuddy（腾讯）**（`~/.codebuddy/settings.json` + `models.json`）以及 **OpenClaw**（`~/.openclaw/openclaw.json`）。
+  - **双信号零子进程安装检测**：自动扫描可执行文件与核心配置文件，**未在本机安装的工具在工作台、Flyout 与系统托盘中自动隐藏**（已有预设无损保留）。
+  - 采用字段级无损合并（Codex / Kimi 基于 `toml_edit` 保留所有注释、插件/项目配置节与 ChatGPT OAuth `tokens`）与临时文件原子写入；首次修改自动备份初始配置至 `~/.ai-token-hud/switcher_backups/`，检测到 `127.0.0.1` / `localhost` 本地代理时主动预警。
+  - 内置 **DeepSeek / 智谱 GLM / Kimi / MiniMax / 阿里百炼 / 硅基流动** 国产大模型快捷模板，支持**一键只读导入** [CC Switch](https://github.com/farion1231/cc-switch)（`~/.cc-switch/cc-switch.db`）与 [Codex Plus Plus](https://github.com/BigPizzaV3/CodexPlusPlus)（`~/.codex-session-delete/settings.json`）已有渠道、捕获本机当前配置、新增/编辑页**自动拉取渠道模型列表**（兼容 `/v1/models` 与 `/v1beta/models`）、以及异步延迟测速。
+  - **全入口一键切换**：可在 **工作台「渠道切换」页**、**HUD 展开面板「渠道切换」标签** 以及 **系统托盘右键「快速切换本地渠道」子菜单** 随时切换。
+- **GitHub Releases 自动更新与无缝自替换重启**：
+  - 支持启动后台自动检查（含 6 小时冷却防限流）与手动检查更新，检测到新版本后在工作台侧边栏/顶部横幅及系统托盘温和提示（支持「立即更新」、「查看说明」、「跳过此版本」）。
+  - 点击「立即更新」后后台流式下载安装包、解压并校验平台可执行文件魔数（Windows `MZ` / Linux `\x7fELF`），随后自动清理/回滚保护下替换原程序、释放单实例互斥锁并无缝重启。
 - **预算与异常处理**：
   - 支持 **每日预算** 与 **月度预算**（HUD 底部实时绘制进度条，≥80% 橙色预警，超支标红）及 **单次高额请求标记阈值**；过滤低于 100ms 与异常毛刺耗时，超过 60 秒无请求指示灯自动置灰。
 - **模型单价、在线目录同步与双币种汇率**：
@@ -64,7 +74,7 @@
 
 ### 独立统计与设置工作台
 
-双击横条、点击 `📅` / 滑块图标或右键托盘打开，共 **6 个选项卡**（支持 `--settings <序号>` 直达）：
+双击横条、点击 `📅` / 滑块图标或右键托盘打开，共 **7 个选项卡**（支持 `--settings <序号>` 直达）：
 
 | 序号 | 选项卡 | 核心功能 |
 | :--- | :--- | :--- |
@@ -74,6 +84,7 @@
 | 2 | **模型单价与汇率** | USD/CNY 汇率在线同步、在线模型目录同步（`models.dev` / OpenRouter）、筛选/行内修改/手动新增自定义模型 |
 | 3 | **外观与悬浮窗** | Modern Glass / Cyber OSD 预览切换、展示模式、`TOTAL` 范围、停靠位置、展开面板高度、DWM 模糊、点击穿透、全局快捷键、预算、开机自启动 |
 | 4 | **数据源与工具** | 采集驱动策略（智能自适应 / 强制 CC Switch / 强制原生扫描）、内核监听路径状态、已安装工具探测与显隐开关 |
+| 6 | **渠道切换** | 自动检测已安装的 9 大国内外 CLI / Desktop 工具（隐藏未安装项），一键切换配置、导入 CC Switch / Codex++、国产模型快捷模板、自动获取模型与延迟测速 |
 
 ---
 
@@ -95,11 +106,12 @@
 
 ## 隐私与安全
 
-- 所有工具日志与 SQLite 数据库均以**只读方式**打开，绝不写入或篡改第三方会话目录。
-- 全部使用统计与自定义配置仅保存在本机 `~/.ai-token-hud/`，不上传任何遥测数据或代码内容。
-- 仅有的两项**可选联网请求**（均可在设置中关闭）：
+- 所有统计扫描器的工具日志与 SQLite 数据库均以**只读方式**打开，绝不被动篡改第三方会话目录；仅当用户在「渠道切换」中显式点击切换时，才以原子合并方式写入对应 CLI 的本地配置文件（并在首次修改前自动备份原配置）。
+- 全部使用统计、渠道预设与自定义配置仅保存在本机 `~/.ai-token-hud/`（Linux 下敏感文件自动限制为 `0600` 权限），不上传任何遥测数据或代码内容。
+- 仅有的**可选 / 按需联网请求**（统计同步项均可在设置中关闭）：
   1. 汇率获取：Linux 使用纯 Rust `ureq` + `rustls`（Windows 使用 WinHTTP API），不拉起任何外部命令行进程，访问 `open.er-api.com` / `api.exchangerate-api.com`。
   2. 在线模型定价同步：同样通过 `ureq` + `rustls`（Windows 为 WinHTTP）访问 `models.dev` / `openrouter.ai` 获取公开模型目录单价。
+  3. 渠道测试与模型拉取：仅在用户手动点击「测速」或「获取模型」时，向用户配置的渠道地址发起单次 HTTP/HTTPS `GET` 请求。
 
 ---
 
@@ -113,7 +125,7 @@
 # 仅需基础编译工具与系统运行时库 (Ubuntu / Debian)
 sudo apt update && sudo apt install -y build-essential pkg-config
 
-git clone -b linux https://github.com/WuDuKangBaZi/ai-token-hud.git
+git clone https://github.com/WuDuKangBaZi/ai-token-hud.git
 cd ai-token-hud
 cargo test
 cargo build --release
@@ -152,6 +164,8 @@ target/release/ai-token-hud.exe --settings 0
 | 文件 | 位置 | 内容 |
 | :--- | :--- | :--- |
 | `config.json` | `~/.ai-token-hud/` | 主题、停靠位置、面板高度、`TOTAL` 范围、汇率、自定义单价、驱动与工具开关 |
+| `providers.json` | `~/.ai-token-hud/` | 本地渠道切换器预设列表与当前各工具激活渠道 ID |
+| `switcher_backups/` | `~/.ai-token-hud/` | 首次切换渠道前自动保留的各 CLI 初始配置文件备份（`.initial.bak`） |
 | `history_cache.json` | `~/.ai-token-hud/` | T-1 历史统计加速缓存（采用 `.tmp` + rename 原子写入） |
 | `native_cache.db` | `~/.ai-token-hud/` | 嵌入式 SQLite WAL 增量缓存库（存储文件游标、多日汇总、会话日明细与今日快照；旧版 `native_*.json` 首次启动自动迁移为 `.bak`） |
 | `pricing_catalog.json` | `~/.ai-token-hud/` | 本地缓存的在线模型定价目录 |
@@ -170,8 +184,8 @@ target/release/ai-token-hud.exe --settings 0
 | 左键拖拽横条 / 抓手 | 自由移动停靠位置，静止后自动磁吸与记忆 |
 | 双击横条 / 点击设置图标 | 打开或关闭统计与设置工作台 |
 | 拖拽展开面板上/下外缘把手 | 实时调整展开面板高度（`200–720 px`） |
-| 右键横条 | 快捷菜单：模式、币种、语言、主题、累计范围（周/月/全）、五方位停靠、穿透、工作台、退出 |
-| 右键系统托盘图标 | 显隐横条、取消穿透、切换主题、复位位置、打开设置、退出 |
+| 右键横条 | 快捷菜单：模式、币种、语言、主题、累计范围（周/月/全）、五方位停靠、穿透、工作台、本地渠道切换入口、退出 |
+| 右键系统托盘图标 | 显隐横条、**快速切换本地渠道**、取消穿透、切换主题、复位位置、打开设置、退出 |
 | 日历中依次点击两个日期 | 自选日历与趋势统计区间 |
 
 ---
@@ -185,9 +199,24 @@ src/
 ├── app.rs             # 应用主状态、事件唤醒循环、窗口尺寸与位置自适应、单测冒烟套件
 ├── collector.rs       # 采集调度（CC Switch / 原生模式）与严格按时间序的实时速率追踪
 ├── config.rs          # 配置持久化、模型单价表与别名解析、有效成本与缓存节省计算、汇率同步
-├── http_client.rs     # 跨平台 HTTPS 客户端（Linux ureq + rustls / Windows 原生 WinHTTP）
+├── http_client.rs     # 跨平台 HTTPS 客户端（Linux ureq + rustls / Windows 原生 WinHTTP、自定义头与延迟测速）
 ├── pricing_catalog.rs # models.dev / OpenRouter 在线定价目录异步拉取、合并与本地缓存
+├── updater.rs         # GitHub Releases 自动检查更新、流式下载、魔数校验与自替换重启
 ├── detector.rs        # 本机已安装 AI 编程工具探测
+├── switcher/          # 本地配置文件直连渠道切换引擎（无损合并、原子写入与首次自动备份）
+│   ├── mod.rs         # SwitchTool(9 工具) / ProviderStore / 双信号零子进程安装检测
+│   ├── presets.rs     # DeepSeek / 智谱 GLM / Kimi / MiniMax / 阿里百炼 / 硅基流动快捷模板
+│   ├── claude.rs      # Claude Code (~/.claude/settings.json) 适配器
+│   ├── codex.rs       # OpenAI Codex CLI / Desktop (~/.codex/config.toml & auth.json) 适配器
+│   ├── gemini.rs      # Gemini CLI (~/.gemini/.env & settings.json，隔离 Antigravity) 适配器
+│   ├── opencode.rs    # OpenCode CLI / Desktop (opencode.json / jsonc & auth.json) 适配器
+│   ├── qwen.rs        # Qwen Code (~/.qwen/settings.json) 适配器
+│   ├── kimi.rs        # Kimi Code (~/.kimi-code/config.toml) 适配器
+│   ├── iflow.rs       # iFlow CLI (~/.iflow/settings.json) 适配器
+│   ├── codebuddy.rs   # CodeBuddy / WorkBuddy (~/.codebuddy/settings.json & models.json) 适配器
+│   ├── openclaw.rs    # OpenClaw (~/.openclaw/openclaw.json) 适配器
+│   ├── importers.rs   # CC Switch (cc-switch.db) 与 Codex Plus Plus (settings.json) 只读导入器
+│   └── models.rs      # 渠道可用模型列表拉取 (/v1/models, /v4/models, /v1beta/models) 与响应解析
 ├── history_cache.rs   # T-1 历史累计加速缓存与单价变更内存重算
 ├── cache_db.rs        # 嵌入式 SQLite WAL 增量缓存库（O(1) 脏键点写、事务原子性与旧 JSON 自动迁移）
 ├── native_scanner.rs  # Claude(+subagents) / Antigravity / Codex(.zst) / Copilot 增量解析与归档
@@ -196,19 +225,20 @@ src/
 ├── stats.rs           # 今日按工具/按模型切片、PeriodBaseCache 多周期模型矩阵聚合
 ├── theme.rs           # Modern Glass & Cyber OSD 视觉令牌与高光/准星表面装饰
 ├── i18n.rs            # 简体中文 / English 国际化字典与时间相对格式
-├── tray.rs            # 跨平台系统托盘（Linux KSNI D-Bus / Windows 托盘）、动态悬停汇总
+├── tray.rs            # 跨平台系统托盘（Linux KSNI D-Bus / Windows 托盘）、动态悬停汇总与渠道切换子菜单
 ├── hotkeys.rs         # 全局热键后台监听（Linux X11 grab_key / Windows RegisterHotKey）
 ├── watcher.rs         # 基于原生文件事件（Linux inotify / Windows ReadDirectoryChangesW）的多目录监听
 ├── win_fx.rs          # 跨平台单实例锁与 Unix IPC、屏幕工作区几何、边缘磁吸与穿透控制
 ├── autostart.rs       # 跨平台开机自启动（Linux XDG Autostart / Windows HKCU Run）与路径自愈
 └── ui/
-    ├── mod.rs          # 通用表格单元格、胶囊标签、切换开关、Sparkline 波形绘图组件
-    ├── hud_bar.rs      # 紧凑/多模式 HUD 横条排版与预算进度条渲染
-    ├── flyout.rs       # 可固定/可调高三合一遥测弹出面板（多周期矩阵 / 今日分布 / 实时请求流）
-    ├── context_menu.rs # HUD 右键上下文快捷菜单
-    ├── analytics.rs    # 工作台：日历与趋势页、消耗全景下钻页、项目与会话排行页
-    ├── pricing_page.rs # 工作台：汇率与模型定价目录行内编辑/新增页
-    └── studio.rs       # 工作台框架、侧边栏导航、外观与驱动设置页
+    ├── mod.rs           # 通用表格单元格、胶囊标签、切换开关、Sparkline 波形绘图组件
+    ├── hud_bar.rs       # 紧凑/多模式 HUD 横条排版与预算进度条渲染
+    ├── flyout.rs        # 可固定/可调高四合一遥测弹出面板（多周期矩阵 / 今日分布 / 实时请求流 / 渠道切换）
+    ├── context_menu.rs  # HUD 右键上下文快捷菜单
+    ├── analytics.rs     # 工作台：日历与趋势页、消耗全景下钻页、项目与会话排行页
+    ├── pricing_page.rs  # 工作台：汇率与模型定价目录行内编辑/新增页
+    ├── switcher_page.rs # 工作台：本地渠道管理、CC Switch / Codex++ 导入、自动获取模型与延迟测速页
+    └── studio.rs        # 工作台框架、侧边栏导航、外观与驱动设置页
 ```
 
 ---

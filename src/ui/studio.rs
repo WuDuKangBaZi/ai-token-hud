@@ -73,6 +73,18 @@ pub fn render_studio_window(app: &mut TokenHudApp, root_ctx: &egui::Context) {
                         pill_badge(ui, &app.config.format_cost(app.cached_today_usd), t.cost_gold, &t);
                     });
 
+                    if let Some(upd_tag) = app.available_update_tag().map(|s| s.to_string()) {
+                        ui.add_space(6.0);
+                        let lbl = if lang.is_en() {
+                            format!("⬆ Update {}", upd_tag)
+                        } else {
+                            format!("⬆ 新版本 {}", upd_tag)
+                        };
+                        if pill_tab(ui, true, &lbl, &t).clicked() {
+                            app.settings_tab = 3;
+                        }
+                    }
+
                     ui.add_space(14.0);
 
                     // 2. 分组侧边导航菜单
@@ -102,9 +114,13 @@ pub fn render_studio_window(app: &mut TokenHudApp, root_ctx: &egui::Context) {
                         (2usize, Icon::TagPrice, lang.tr("模型单价与汇率", "Pricing & Rates")),
                         (3usize, Icon::Sliders, lang.tr("外观与悬浮窗", "Appearance & HUD")),
                         (4usize, Icon::CpuDriver, lang.tr("数据源与工具", "Drivers & Tools")),
+                        (6usize, Icon::Swap, lang.tr("渠道切换", "Provider Switch")),
                     ] {
                         if sidebar_nav_item(ui, app.settings_tab == idx, icon, label, &t).clicked() {
                             app.settings_tab = idx;
+                            if idx == 6 {
+                                app.refresh_switcher_live();
+                            }
                         }
                     }
 
@@ -154,6 +170,7 @@ pub fn render_studio_window(app: &mut TokenHudApp, root_ctx: &egui::Context) {
                         2 => "studio_pricing_scroll",
                         3 => "studio_appearance_scroll",
                         5 => "studio_projects_scroll",
+                        6 => "studio_switcher_scroll",
                         _ => "studio_drivers_scroll",
                     };
 
@@ -162,12 +179,14 @@ pub fn render_studio_window(app: &mut TokenHudApp, root_ctx: &egui::Context) {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            render_update_banner(app, ui, root_ctx, &t);
                             match app.settings_tab {
                                 0 => crate::ui::analytics::render_analytics_page(app, ui, &t),
                                 1 => crate::ui::analytics::render_breakdown_page(app, ui, &t),
                                 2 => crate::ui::pricing_page::render_pricing_page(app, ui, root_ctx, &t),
                                 3 => render_appearance_page(app, ui, root_ctx, &t),
                                 5 => crate::ui::analytics::render_projects_page(app, ui, &t),
+                                6 => crate::ui::switcher_page::render_switcher_page(app, ui, root_ctx, &t),
                                 _ => render_drivers_page(app, ui, &t),
                             }
                         });
@@ -672,6 +691,351 @@ fn render_appearance_page(app: &mut TokenHudApp, ui: &mut egui::Ui, root_ctx: &e
         }
     });
     theme::paint_surface_accents(ui.painter(), budget_card.response.rect.shrink(0.5), t);
+
+    ui.add_space(8.0);
+
+    // 5. 软件版本与 GitHub Releases 自动更新设置卡片
+    let upd_card = theme::card_with(t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new(lang.tr("软件版本与自动更新", "Software Version & Auto-Update"))
+                    .size(12.5)
+                    .strong()
+                    .color(t.text_primary),
+            );
+            pill_badge(
+                ui,
+                &format!("v{}", crate::updater::CURRENT_VERSION),
+                t.accent,
+                t,
+            );
+            if let Some(ts) = app.config.last_update_check_ts {
+                let elapsed = (chrono::Utc::now().timestamp() - ts).max(0) as f64;
+                let ago = crate::i18n::format_ago(lang, elapsed);
+                ui.label(
+                    RichText::new(format!("{}: {}", lang.tr("上次检查", "Last checked"), ago))
+                        .size(10.5)
+                        .color(t.text_muted),
+                );
+            }
+        });
+
+        ui.add_space(4.0);
+        if render_switch_line(
+            ui,
+            lang.tr("启动时自动检查 GitHub Releases 新版本", "Auto-check GitHub Releases on startup"),
+            lang.tr("含 6 小时冷却防限流，检测到新版本后仅在侧边栏与托盘温和提示", "6h cooldown to avoid rate limits; notifies quietly in Studio & tray"),
+            &mut app.config.auto_check_update,
+            t,
+        ) {
+            app.config.save();
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if app.update_state.is_busy() {
+                pill_badge(ui, lang.tr("正在检查 / 更新中...", "Checking / Updating..."), t.accent, t);
+            } else if icons::action_button(
+                ui,
+                Icon::Refresh,
+                lang.tr("立即检查更新", "Check for Updates"),
+                t.accent,
+                t.input_bg,
+                t.row_hover,
+                t.border_subtle,
+                t.control_rounding,
+            )
+            .clicked()
+            {
+                app.trigger_update_check(root_ctx, true);
+            }
+
+            if icons::action_button(
+                ui,
+                Icon::Globe,
+                lang.tr("GitHub Releases", "GitHub Releases"),
+                t.text_secondary,
+                t.input_bg,
+                t.row_hover,
+                t.border_subtle,
+                t.control_rounding,
+            )
+            .clicked()
+            {
+                crate::win_fx::open_external_url(crate::updater::RELEASES_PAGE_URL);
+            }
+
+            if let Some(skipped) = app.config.skipped_update_version.clone() {
+                let skip_lbl = if lang.is_en() {
+                    format!("Clear skipped ({})", skipped)
+                } else {
+                    format!("取消跳过 ({})", skipped)
+                };
+                if pill_tab(ui, false, &skip_lbl, t).clicked() {
+                    app.config.skipped_update_version = None;
+                    app.config.save();
+                    app.trigger_update_check(root_ctx, true);
+                }
+            }
+        });
+
+        match &app.update_state {
+            crate::updater::UpdateState::UpToDate { latest_tag } => {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if lang.is_en() {
+                        format!("You are up to date (latest: {}).", latest_tag)
+                    } else {
+                        format!("当前已是最新版本（最新 Release: {}）。", latest_tag)
+                    })
+                    .size(11.0)
+                    .color(t.success),
+                );
+            }
+            crate::updater::UpdateState::Error { info: None, message } => {
+                ui.add_space(4.0);
+                ui.label(RichText::new(message).size(11.0).color(t.danger));
+            }
+            _ => {}
+        }
+    });
+    theme::paint_surface_accents(ui.painter(), upd_card.response.rect.shrink(0.5), t);
+}
+
+fn render_update_banner(
+    app: &mut TokenHudApp,
+    ui: &mut egui::Ui,
+    root_ctx: &egui::Context,
+    t: &ThemeTokens,
+) {
+    use crate::updater::UpdateState;
+    let lang = app.config.lang();
+
+    let should_show = match &app.update_state {
+        UpdateState::Available(info) => {
+            app.config.skipped_update_version.as_deref() != Some(info.tag_name.as_str())
+        }
+        UpdateState::Downloading { .. }
+        | UpdateState::Extracting { .. }
+        | UpdateState::Replacing { .. }
+        | UpdateState::Restarting { .. } => true,
+        UpdateState::Error { info: Some(_), .. } => true,
+        _ => false,
+    };
+    if !should_show {
+        return;
+    }
+
+    let state_snapshot = app.update_state.clone();
+    let Some(info) = state_snapshot.info().cloned() else {
+        return;
+    };
+
+    let border_col = match &state_snapshot {
+        UpdateState::Error { .. } => t.danger,
+        _ => t.accent,
+    };
+    let fill_col = theme::with_alpha(border_col, 18);
+
+    let mut start_update = false;
+    let mut skip_update = false;
+
+    Frame::none()
+        .fill(fill_col)
+        .stroke(Stroke::new(1.1, border_col))
+        .rounding(Rounding::same(t.card_rounding))
+        .inner_margin(Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(if lang.is_en() {
+                        format!("New Version Available: {}", info.tag_name)
+                    } else {
+                        format!("发现新版本: {}", info.tag_name)
+                    })
+                    .size(12.5)
+                    .strong()
+                    .color(t.text_primary),
+                );
+                pill_badge(
+                    ui,
+                    &format!("v{} → {}", crate::updater::CURRENT_VERSION, info.tag_name),
+                    t.success,
+                    t,
+                );
+                if let Some(asset) = &info.asset {
+                    let mb = asset.size as f64 / (1024.0 * 1024.0);
+                    if mb > 0.05 {
+                        pill_badge(ui, &format!("{:.1} MB", mb), t.text_muted, t);
+                    }
+                }
+            });
+
+            let notes = crate::updater::summarize_release_notes(&info.body, 4);
+            if !notes.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(notes).size(10.8).color(t.text_secondary));
+            }
+
+            ui.add_space(6.0);
+            match &state_snapshot {
+                UpdateState::Available(_) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if info.asset.is_some() {
+                            if icons::action_button(
+                                ui,
+                                Icon::Bolt,
+                                lang.tr("立即更新", "Update Now"),
+                                t.success,
+                                theme::with_alpha(t.success, 24),
+                                t.row_hover,
+                                t.success,
+                                t.control_rounding,
+                            )
+                            .clicked()
+                            {
+                                start_update = true;
+                            }
+                        } else {
+                            pill_badge(
+                                ui,
+                                lang.tr("未匹配到自动安装包", "No matching asset"),
+                                t.warning,
+                                t,
+                            );
+                        }
+
+                        if icons::action_button(
+                            ui,
+                            Icon::Globe,
+                            lang.tr("查看说明", "Release Notes"),
+                            t.accent,
+                            t.input_bg,
+                            t.row_hover,
+                            t.border_subtle,
+                            t.control_rounding,
+                        )
+                        .clicked()
+                        {
+                            crate::win_fx::open_external_url(&info.html_url);
+                        }
+
+                        if icons::action_button(
+                            ui,
+                            Icon::Close,
+                            lang.tr("跳过此版本", "Skip Version"),
+                            t.text_muted,
+                            t.input_bg,
+                            t.row_hover,
+                            t.border_subtle,
+                            t.control_rounding,
+                        )
+                        .clicked()
+                        {
+                            skip_update = true;
+                        }
+                    });
+                }
+                UpdateState::Downloading { downloaded, total, .. } => {
+                    let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                    let (ratio, label) = match total {
+                        Some(tot) if *tot > 0 => {
+                            let r = (*downloaded as f64 / *tot as f64).clamp(0.0, 1.0) as f32;
+                            let tot_mb = *tot as f64 / (1024.0 * 1024.0);
+                            (
+                                r,
+                                format!(
+                                    "{} {:.1} / {:.1} MB ({:.0}%)",
+                                    lang.tr("正在静默下载:", "Downloading:"),
+                                    dl_mb,
+                                    tot_mb,
+                                    r * 100.0
+                                ),
+                            )
+                        }
+                        _ => (
+                            0.35,
+                            format!("{} {:.1} MB", lang.tr("正在静默下载:", "Downloading:"), dl_mb),
+                        ),
+                    };
+                    ui.horizontal(|ui| {
+                        theme::share_bar(ui, 220.0, 8.0, ratio, t.accent, t);
+                        ui.label(RichText::new(label).font(theme::mono(10.8)).color(t.accent));
+                    });
+                }
+                UpdateState::Extracting { .. } => {
+                    ui.label(
+                        RichText::new(lang.tr("正在解压并校验可执行文件完整性...", "Extracting & verifying binary integrity..."))
+                            .size(11.0)
+                            .color(t.accent),
+                    );
+                }
+                UpdateState::Replacing { .. } => {
+                    ui.label(
+                        RichText::new(lang.tr("正在安全替换程序文件...", "Safely replacing executable..."))
+                            .size(11.0)
+                            .color(t.accent),
+                    );
+                }
+                UpdateState::Restarting { .. } => {
+                    ui.label(
+                        RichText::new(lang.tr("正在重启以应用新版本...", "Restarting into updated version..."))
+                            .size(11.0)
+                            .color(t.success),
+                    );
+                }
+                UpdateState::Error { message, .. } => {
+                    ui.label(RichText::new(message).size(11.0).color(t.danger));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if info.asset.is_some()
+                            && icons::action_button(
+                                ui,
+                                Icon::Refresh,
+                                lang.tr("重试更新", "Retry"),
+                                t.accent,
+                                t.input_bg,
+                                t.row_hover,
+                                t.border_subtle,
+                                t.control_rounding,
+                            )
+                            .clicked()
+                        {
+                            start_update = true;
+                        }
+                        if icons::action_button(
+                            ui,
+                            Icon::Globe,
+                            lang.tr("打开 GitHub Releases 手动下载", "Open GitHub Releases"),
+                            t.warning,
+                            t.input_bg,
+                            t.row_hover,
+                            t.border_subtle,
+                            t.control_rounding,
+                        )
+                        .clicked()
+                        {
+                            crate::win_fx::open_external_url(&info.html_url);
+                        }
+                    });
+                }
+                _ => {}
+            }
+        });
+    ui.add_space(8.0);
+
+    if start_update {
+        app.trigger_start_update(root_ctx);
+    } else if skip_update {
+        app.skip_available_update();
+    }
 }
 
 fn render_theme_preview_card(

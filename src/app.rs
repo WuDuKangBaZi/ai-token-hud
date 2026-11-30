@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -11,6 +11,7 @@ use crate::history_cache::HistoryCache;
 use crate::project_stats::{ProjectAttributionReport, ProjectStatsEngine, SessionProjectIndex};
 use crate::range_stats::{RangeBreakdown, RangePreset, RangeStatsCalculator};
 use crate::stats::{ModelPeriodCost, ModelStats, PeriodBaseCache, StatsEngine, ToolStats};
+use crate::switcher::{LiveConfigSnapshot, ProviderProfile, ProviderStore, SwitchTool};
 use crate::theme::{self, ThemeKind};
 use crate::ui::context_menu::{render_context_menu, CONTEXT_MENU_VIEWPORT_HEIGHT};
 use crate::ui::flyout::render_flyout;
@@ -43,6 +44,71 @@ pub struct FullRescanResult {
     pub daily_count: usize,
     pub session_day_count: usize,
     pub today_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwitcherEditorState {
+    pub open: bool,
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub reveal_key: bool,
+    pub model: String,
+    pub is_official: bool,
+    pub notes: String,
+    pub claude_opus: String,
+    pub claude_sonnet: String,
+    pub claude_haiku: String,
+    pub codex_provider_key: String,
+    pub codex_wire_api: String,
+    pub codex_use_bearer_token: bool,
+    pub opencode_provider_key: String,
+    pub opencode_npm: String,
+    pub extra_models: Vec<String>,
+    pub extra_provider_key: String,
+    pub kimi_provider_type: String,
+    pub openclaw_api_type: String,
+    pub fetched_models: Vec<String>,
+    pub model_filter: String,
+    pub is_fetching_models: bool,
+    pub fetch_models_status: Option<(bool, String)>,
+    pub claude_pick_slot: usize,
+    pub error: Option<String>,
+}
+
+impl Default for SwitcherEditorState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            editing_id: None,
+            name: String::new(),
+            base_url: String::new(),
+            api_key: String::new(),
+            reveal_key: false,
+            model: String::new(),
+            is_official: false,
+            notes: String::new(),
+            claude_opus: String::new(),
+            claude_sonnet: String::new(),
+            claude_haiku: String::new(),
+            codex_provider_key: "custom".to_string(),
+            codex_wire_api: "responses".to_string(),
+            codex_use_bearer_token: false,
+            opencode_provider_key: String::new(),
+            opencode_npm: "@ai-sdk/openai-compatible".to_string(),
+            extra_models: Vec::new(),
+            extra_provider_key: String::new(),
+            kimi_provider_type: "openai_legacy".to_string(),
+            openclaw_api_type: "openai-completions".to_string(),
+            fetched_models: Vec::new(),
+            model_filter: String::new(),
+            is_fetching_models: false,
+            fetch_models_status: None,
+            claude_pick_slot: 0,
+            error: None,
+        }
+    }
 }
 
 pub struct TokenHudApp {
@@ -153,6 +219,26 @@ pub struct TokenHudApp {
 
     pub autostart_enabled: bool,
     pub autostart_error: Option<String>,
+
+    // 本地渠道切换器状态
+    pub provider_store: ProviderStore,
+    pub switcher_selected_tool: SwitchTool,
+    pub switcher_status: Option<(bool, String)>,
+    pub switcher_live_cache: HashMap<String, LiveConfigSnapshot>,
+    pub switcher_reveal_keys: HashMap<String, bool>,
+    pub switcher_probe_results: HashMap<String, Result<(u16, u64), String>>,
+    pub switcher_probing_ids: HashSet<String>,
+    pub probe_tx: std::sync::mpsc::Sender<(String, Result<(u16, u64), String>)>,
+    pub probe_rx: std::sync::mpsc::Receiver<(String, Result<(u16, u64), String>)>,
+    pub models_fetch_tx: std::sync::mpsc::Sender<Result<Vec<String>, String>>,
+    pub models_fetch_rx: std::sync::mpsc::Receiver<Result<Vec<String>, String>>,
+    pub switcher_editor: SwitcherEditorState,
+
+    // GitHub Releases 自动更新状态与通道
+    pub update_state: crate::updater::UpdateState,
+    pub update_tx: std::sync::mpsc::Sender<crate::updater::UpdateEvent>,
+    pub update_rx: std::sync::mpsc::Receiver<crate::updater::UpdateEvent>,
+
     pub frame_count: usize,
     pub last_activity: Instant,
     pub has_trimmed_idle: bool,
@@ -172,6 +258,8 @@ impl TokenHudApp {
             app.config.lang(),
             app.config.click_through,
             app.theme_kind(),
+            &app.build_tray_switch_menus(),
+            app.available_update_tag(),
         );
         if app.config.global_hotkeys_enabled {
             app.hotkey_manager = crate::hotkeys::GlobalHotkeyManager::start(ctx.clone());
@@ -183,7 +271,7 @@ impl TokenHudApp {
         let args: Vec<String> = std::env::args().collect();
         if let Some(i) = args.iter().position(|a| a == "--settings") {
             app.show_settings_window = true;
-            app.settings_tab = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0).min(5);
+            app.settings_tab = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0).min(6);
             if app.settings_tab == 5 {
                 app.refresh_project_attribution();
             }
@@ -211,6 +299,17 @@ impl TokenHudApp {
             });
         }
 
+        if !cfg!(test) {
+            let now_ts = chrono::Utc::now().timestamp();
+            if crate::updater::should_auto_check(
+                app.config.auto_check_update,
+                app.config.last_update_check_ts,
+                now_ts,
+            ) {
+                app.trigger_update_check(ctx, false);
+            }
+        }
+
         app
     }
 
@@ -228,8 +327,27 @@ impl TokenHudApp {
         let (rate_tx, rate_rx) = std::sync::mpsc::channel();
         let (pricing_tx, pricing_rx) = std::sync::mpsc::channel();
         let (rescan_tx, rescan_rx) = std::sync::mpsc::channel();
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        let (models_fetch_tx, models_fetch_rx) = std::sync::mpsc::channel();
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
         let mut calendar_state = crate::range_stats::CalendarViewerState::new();
         calendar_state.refresh(&collector, &config);
+
+        let provider_store = if cfg!(test) {
+            ProviderStore::default()
+        } else {
+            ProviderStore::load()
+        };
+        let mut switcher_selected_tool = SwitchTool::Claude;
+        if !cfg!(test) {
+            let home = crate::switcher::default_home_dir();
+            for tool in SwitchTool::ALL {
+                if crate::switcher::adapter(tool).is_installed(&home) {
+                    switcher_selected_tool = tool;
+                    break;
+                }
+            }
+        }
 
         let mut app = Self {
             config,
@@ -322,6 +440,21 @@ impl TokenHudApp {
             rescan_rx,
             autostart_enabled: crate::autostart::is_enabled(),
             autostart_error: None,
+            provider_store,
+            switcher_selected_tool,
+            switcher_status: None,
+            switcher_live_cache: HashMap::new(),
+            switcher_reveal_keys: HashMap::new(),
+            switcher_probe_results: HashMap::new(),
+            switcher_probing_ids: HashSet::new(),
+            probe_tx,
+            probe_rx,
+            models_fetch_tx,
+            models_fetch_rx,
+            switcher_editor: SwitcherEditorState::default(),
+            update_state: crate::updater::UpdateState::Idle,
+            update_tx,
+            update_rx,
             frame_count: 0,
             last_activity: Instant::now(),
             has_trimmed_idle: false,
@@ -329,6 +462,7 @@ impl TokenHudApp {
 
         app.refresh_stats();
         app.refresh_breakdown();
+        app.refresh_switcher_live();
         app
     }
 
@@ -339,8 +473,493 @@ impl TokenHudApp {
 
     pub fn sync_tray_menu(&self) {
         if let Some(tray) = &self.tray {
-            tray.sync_state(self.config.lang(), self.config.click_through, self.theme_kind());
+            tray.sync_state(
+                self.config.lang(),
+                self.config.click_through,
+                self.theme_kind(),
+                &self.build_tray_switch_menus(),
+                self.available_update_tag(),
+            );
         }
+    }
+
+    pub fn available_update_tag(&self) -> Option<&str> {
+        match &self.update_state {
+            crate::updater::UpdateState::Available(info) => {
+                if self.config.skipped_update_version.as_deref() == Some(info.tag_name.as_str()) {
+                    None
+                } else {
+                    Some(info.tag_name.as_str())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn trigger_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if cfg!(test) || self.update_state.is_busy() {
+            return;
+        }
+        if manual {
+            self.update_state = crate::updater::UpdateState::Checking;
+        }
+        let tx = self.update_tx.clone();
+        let ctx_rep = ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::updater::check_latest_release(crate::updater::CURRENT_VERSION);
+            let _ = tx.send(crate::updater::UpdateEvent::CheckDone { manual, result });
+            ctx_rep.request_repaint();
+        });
+    }
+
+    pub fn trigger_start_update(&mut self, ctx: &egui::Context) {
+        if cfg!(test) || self.update_state.is_busy() {
+            return;
+        }
+        let Some(info) = self.update_state.info().cloned() else {
+            return;
+        };
+        self.update_state = crate::updater::UpdateState::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total: info.asset.as_ref().and_then(|a| (a.size > 0).then_some(a.size)),
+        };
+        let tx = self.update_tx.clone();
+        let ctx_rep = ctx.clone();
+        std::thread::spawn(move || {
+            crate::updater::download_and_install_update(&info, |ev| {
+                let _ = tx.send(ev);
+                ctx_rep.request_repaint();
+            });
+        });
+    }
+
+    pub fn skip_available_update(&mut self) {
+        if let Some(info) = self.update_state.info().cloned() {
+            self.config.skipped_update_version = Some(info.tag_name);
+            self.config.save();
+            self.update_state = crate::updater::UpdateState::Idle;
+            self.sync_tray_menu();
+        }
+    }
+
+    fn complete_update_and_restart(&mut self, exe_path: &std::path::Path) {
+        if cfg!(test) {
+            return;
+        }
+        let info_opt = self.update_state.info().cloned();
+        if let Some(info) = info_opt.clone() {
+            self.update_state = crate::updater::UpdateState::Restarting { info };
+        }
+        self.config.save();
+        self.collector.shutdown_native_cache();
+        self.tray = None;
+        self.hotkey_manager = None;
+        crate::win_fx::release_single_instance();
+
+        match std::process::Command::new(exe_path).spawn() {
+            Ok(_) => {
+                std::process::exit(0);
+            }
+            Err(e) => {
+                let lang = self.config.lang();
+                self.update_state = crate::updater::UpdateState::Error {
+                    info: info_opt,
+                    message: if lang.is_en() {
+                        format!("Updated binary written, but failed to restart automatically: {}", e)
+                    } else {
+                        format!("新版程序已替换完成，但自动拉起重启失败: {}", e)
+                    },
+                };
+            }
+        }
+    }
+
+    pub fn installed_switch_tools(&self) -> Vec<SwitchTool> {
+        SwitchTool::ALL
+            .iter()
+            .copied()
+            .filter(|tool| {
+                self.switcher_live_cache
+                    .get(tool.id())
+                    .is_some_and(|s| s.installed)
+            })
+            .collect()
+    }
+
+    pub fn build_tray_switch_menus(&self) -> Vec<crate::tray::TrayToolMenu> {
+        self.installed_switch_tools()
+            .into_iter()
+            .map(|tool| {
+                let active = self.provider_store.active_id(tool);
+                let profiles = self
+                    .provider_store
+                    .profiles_for(tool)
+                    .into_iter()
+                    .map(|p| (p.id.clone(), p.name.clone(), active == Some(p.id.as_str())))
+                    .collect();
+                crate::tray::TrayToolMenu {
+                    tool_id: tool.id().to_string(),
+                    tool_name: tool.display_name().to_string(),
+                    profiles,
+                }
+            })
+            .collect()
+    }
+
+    pub fn refresh_switcher_live(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let home = crate::switcher::default_home_dir();
+        self.switcher_live_cache.clear();
+        for tool in SwitchTool::ALL {
+            let snap = crate::switcher::adapter(tool).read_live(&home);
+            self.switcher_live_cache.insert(tool.id().to_string(), snap);
+        }
+        let installed = self.installed_switch_tools();
+        if !installed.is_empty() && !installed.contains(&self.switcher_selected_tool) {
+            self.switcher_selected_tool = installed[0];
+        }
+    }
+
+    pub fn switch_provider(&mut self, tool: SwitchTool, profile_id: &str) {
+        let lang = self.config.lang();
+        let Some(profile) = self
+            .provider_store
+            .profiles
+            .iter()
+            .find(|p| p.tool == tool && p.id == profile_id)
+            .cloned()
+        else {
+            self.switcher_status = Some((
+                false,
+                lang.tr("未找到目标渠道配置", "Target provider profile not found")
+                    .to_string(),
+            ));
+            return;
+        };
+
+        let home = crate::switcher::default_home_dir();
+        let backup = crate::switcher::default_backup_root();
+        let sw = crate::switcher::adapter(tool);
+        match sw.apply_profile(&home, &backup, &profile) {
+            Ok(written) => {
+                self.provider_store.set_active(tool, &profile.id);
+                let save_warn = self.provider_store.save().err();
+                self.refresh_switcher_live();
+                self.sync_tray_menu();
+                let msg = if lang.is_en() {
+                    format!(
+                        "Switched {} to \"{}\" ({} file(s) updated). Restart CLI session to take effect.{}",
+                        tool.display_name(),
+                        profile.name,
+                        written.len(),
+                        save_warn
+                            .map(|e| format!(" [warn: {}]", e))
+                            .unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "已将 {} 切换为「{}」（更新 {} 个配置文件），新开或重启终端会话生效。{}",
+                        tool.display_name(),
+                        profile.name,
+                        written.len(),
+                        save_warn
+                            .map(|e| format!("（保存警告: {}）", e))
+                            .unwrap_or_default()
+                    )
+                };
+                self.switcher_status = Some((true, msg));
+            }
+            Err(e) => {
+                self.switcher_status = Some((
+                    false,
+                    if lang.is_en() {
+                        format!("Switch failed for {}: {}", tool.display_name(), e)
+                    } else {
+                        format!("{} 切换失败: {}", tool.display_name(), e)
+                    },
+                ));
+            }
+        }
+    }
+
+    pub fn import_from_cc_switch(&mut self) {
+        let lang = self.config.lang();
+        let home = crate::switcher::default_home_dir();
+        let db_path = crate::switcher::importers::cc_switch_db_path(&home);
+        match crate::switcher::importers::import_from_cc_switch(&db_path) {
+            Ok(imported) => {
+                let total = imported.len();
+                let report = crate::switcher::importers::merge_imported_profiles(
+                    &mut self.provider_store,
+                    imported,
+                );
+                let _ = self.provider_store.save();
+                self.sync_tray_menu();
+                self.switcher_status = Some((
+                    true,
+                    if lang.is_en() {
+                        format!(
+                            "CC Switch import complete: {} scanned ({} added, {} updated).",
+                            total, report.added, report.updated
+                        )
+                    } else {
+                        format!(
+                            "已从 CC Switch 导入 {} 条渠道（新增 {}，更新 {}）。",
+                            total, report.added, report.updated
+                        )
+                    },
+                ));
+            }
+            Err(e) => {
+                self.switcher_status = Some((false, e));
+            }
+        }
+    }
+
+    pub fn import_from_codex_plus_plus(&mut self) {
+        let lang = self.config.lang();
+        let home = crate::switcher::default_home_dir();
+        let settings_path = crate::switcher::importers::codex_plus_plus_settings_path(&home);
+        match crate::switcher::importers::import_from_codex_plus_plus(&settings_path) {
+            Ok(imported) => {
+                let total = imported.len();
+                let report = crate::switcher::importers::merge_imported_profiles(
+                    &mut self.provider_store,
+                    imported,
+                );
+                let _ = self.provider_store.save();
+                self.sync_tray_menu();
+                self.switcher_status = Some((
+                    true,
+                    if lang.is_en() {
+                        format!(
+                            "Codex Plus Plus import complete: {} scanned ({} added, {} updated).",
+                            total, report.added, report.updated
+                        )
+                    } else {
+                        format!(
+                            "已从 Codex Plus Plus 导入 {} 条渠道（新增 {}，更新 {}）。",
+                            total, report.added, report.updated
+                        )
+                    },
+                ));
+            }
+            Err(e) => {
+                self.switcher_status = Some((false, e));
+            }
+        }
+    }
+
+    pub fn capture_live_provider(&mut self, tool: SwitchTool) {
+        let lang = self.config.lang();
+        let home = crate::switcher::default_home_dir();
+        let sw = crate::switcher::adapter(tool);
+        match sw.capture_live_profile(&home) {
+            Some(profile) => {
+                let pid = profile.id.clone();
+                let pname = profile.name.clone();
+                self.provider_store.upsert(profile);
+                if self.provider_store.active_id(tool).is_none() {
+                    self.provider_store.set_active(tool, &pid);
+                }
+                let _ = self.provider_store.save();
+                self.refresh_switcher_live();
+                self.sync_tray_menu();
+                self.switcher_status = Some((
+                    true,
+                    if lang.is_en() {
+                        format!("Captured current {} config as \"{}\".", tool.display_name(), pname)
+                    } else {
+                        format!("已捕获 {} 当前本地配置为「{}」。", tool.display_name(), pname)
+                    },
+                ));
+            }
+            None => {
+                self.switcher_status = Some((
+                    false,
+                    if lang.is_en() {
+                        format!("No existing local config file found for {}.", tool.display_name())
+                    } else {
+                        format!("未检测到 {} 的本地配置文件。", tool.display_name())
+                    },
+                ));
+            }
+        }
+    }
+
+    pub fn trigger_provider_probe(&mut self, profile_id: String, base_url: String, ctx: &egui::Context) {
+        if base_url.trim().is_empty() || self.switcher_probing_ids.contains(&profile_id) {
+            return;
+        }
+        self.switcher_probing_ids.insert(profile_id.clone());
+        let tx = self.probe_tx.clone();
+        let ctx_rep = ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::http_client::probe_endpoint(&base_url, 6);
+            let _ = tx.send((profile_id, res));
+            ctx_rep.request_repaint();
+        });
+    }
+
+    pub fn open_switcher_editor_new(&mut self, tool: SwitchTool) {
+        self.switcher_selected_tool = tool;
+        self.switcher_editor = SwitcherEditorState {
+            open: true,
+            ..Default::default()
+        };
+    }
+
+    pub fn open_switcher_editor_edit(&mut self, profile: &ProviderProfile) {
+        self.switcher_selected_tool = profile.tool;
+        self.switcher_editor = SwitcherEditorState {
+            open: true,
+            editing_id: Some(profile.id.clone()),
+            name: profile.name.clone(),
+            base_url: profile.base_url.clone(),
+            api_key: profile.api_key.clone(),
+            reveal_key: false,
+            model: profile.model.clone(),
+            is_official: profile.is_official,
+            notes: profile.notes.clone(),
+            claude_opus: profile.claude_opus_model.clone(),
+            claude_sonnet: profile.claude_sonnet_model.clone(),
+            claude_haiku: profile.claude_haiku_model.clone(),
+            codex_provider_key: profile.codex_provider_key.clone(),
+            codex_wire_api: profile.codex_wire_api.clone(),
+            codex_use_bearer_token: profile.codex_use_bearer_token,
+            opencode_provider_key: profile.opencode_provider_key.clone(),
+            opencode_npm: profile.opencode_npm.clone(),
+            extra_models: profile.extra_models.clone(),
+            extra_provider_key: profile.extra_provider_key.clone(),
+            kimi_provider_type: profile.kimi_provider_type.clone(),
+            openclaw_api_type: profile.openclaw_api_type.clone(),
+            fetched_models: Vec::new(),
+            model_filter: String::new(),
+            is_fetching_models: false,
+            fetch_models_status: None,
+            claude_pick_slot: 0,
+            error: None,
+        };
+    }
+
+    pub fn trigger_fetch_provider_models(&mut self, ctx: &egui::Context) {
+        if self.switcher_editor.is_fetching_models {
+            return;
+        }
+        let lang = self.config.lang();
+        let tool = self.switcher_selected_tool;
+        let effective_url = if self.switcher_editor.is_official {
+            crate::switcher::models::default_official_base_url(tool)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            self.switcher_editor.base_url.trim().to_string()
+        };
+
+        if effective_url.is_empty() {
+            self.switcher_editor.fetch_models_status = Some((
+                false,
+                lang.tr("请先填写 Base URL 再获取模型列表", "Please enter Base URL first")
+                    .to_string(),
+            ));
+            return;
+        }
+
+        if let Err(e) = crate::http_client::parse_http_url(&effective_url) {
+            self.switcher_editor.fetch_models_status = Some((false, e));
+            return;
+        }
+
+        self.switcher_editor.is_fetching_models = true;
+        self.switcher_editor.fetch_models_status = None;
+        let api_key = self.switcher_editor.api_key.clone();
+        let tx = self.models_fetch_tx.clone();
+        let ctx_rep = ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::switcher::models::fetch_provider_models(tool, &effective_url, &api_key);
+            let _ = tx.send(res);
+            ctx_rep.request_repaint();
+        });
+    }
+
+    pub fn save_switcher_editor(&mut self) {
+        let lang = self.config.lang();
+        let name = self.switcher_editor.name.trim().to_string();
+        if name.is_empty() {
+            self.switcher_editor.error = Some(
+                lang.tr("请填写渠道名称", "Provider name is required")
+                    .to_string(),
+            );
+            return;
+        }
+        if !self.switcher_editor.is_official && !self.switcher_editor.base_url.trim().is_empty() {
+            if let Err(e) = crate::http_client::parse_http_url(&self.switcher_editor.base_url) {
+                self.switcher_editor.error = Some(e);
+                return;
+            }
+        }
+
+        let tool = self.switcher_selected_tool;
+        let mut profile = self
+            .switcher_editor
+            .editing_id
+            .as_deref()
+            .and_then(|id| self.provider_store.find_by_id(id).cloned())
+            .unwrap_or_else(|| ProviderProfile::new(tool, &name));
+
+        profile.tool = tool;
+        profile.name = name;
+        profile.base_url = self.switcher_editor.base_url.trim().to_string();
+        profile.api_key = self.switcher_editor.api_key.trim().to_string();
+        profile.model = self.switcher_editor.model.trim().to_string();
+        profile.is_official = self.switcher_editor.is_official;
+        profile.notes = self.switcher_editor.notes.trim().to_string();
+        profile.claude_opus_model = self.switcher_editor.claude_opus.trim().to_string();
+        profile.claude_sonnet_model = self.switcher_editor.claude_sonnet.trim().to_string();
+        profile.claude_haiku_model = self.switcher_editor.claude_haiku.trim().to_string();
+        profile.codex_provider_key = if self.switcher_editor.codex_provider_key.trim().is_empty() {
+            "custom".to_string()
+        } else {
+            self.switcher_editor.codex_provider_key.trim().to_string()
+        };
+        profile.codex_wire_api = if self.switcher_editor.codex_wire_api.trim().is_empty() {
+            "responses".to_string()
+        } else {
+            self.switcher_editor.codex_wire_api.trim().to_string()
+        };
+        profile.codex_use_bearer_token = self.switcher_editor.codex_use_bearer_token;
+        profile.opencode_provider_key = self.switcher_editor.opencode_provider_key.trim().to_string();
+        profile.opencode_npm = if self.switcher_editor.opencode_npm.trim().is_empty() {
+            "@ai-sdk/openai-compatible".to_string()
+        } else {
+            self.switcher_editor.opencode_npm.trim().to_string()
+        };
+        profile.extra_models = self.switcher_editor.extra_models.clone();
+        profile.extra_provider_key = self.switcher_editor.extra_provider_key.trim().to_string();
+        profile.kimi_provider_type = if self.switcher_editor.kimi_provider_type.trim().is_empty() {
+            "openai_legacy".to_string()
+        } else {
+            self.switcher_editor.kimi_provider_type.trim().to_string()
+        };
+        profile.openclaw_api_type = if self.switcher_editor.openclaw_api_type.trim().is_empty() {
+            "openai-completions".to_string()
+        } else {
+            self.switcher_editor.openclaw_api_type.trim().to_string()
+        };
+
+        self.provider_store.upsert(profile);
+        let _ = self.provider_store.save();
+        self.sync_tray_menu();
+        self.switcher_editor.open = false;
+        self.switcher_editor.error = None;
+        self.switcher_status = Some((
+            true,
+            lang.tr("渠道预设已保存", "Provider profile saved")
+                .to_string(),
+        ));
     }
 
     pub fn update_tray_tooltip(&mut self) {
@@ -869,11 +1488,18 @@ impl TokenHudApp {
         let pending_tab = crate::tray::PENDING_SETTINGS_TAB.swap(-1, Ordering::SeqCst);
         if pending_tab >= 0 {
             self.show_settings_window = true;
-            self.settings_tab = (pending_tab as usize).min(5);
+            self.settings_tab = (pending_tab as usize).min(6);
             if self.settings_tab == 0 {
                 self.calendar_state.refresh(&self.collector, &self.config);
             } else if self.settings_tab == 5 {
                 self.refresh_project_attribution();
+            } else if self.settings_tab == 6 {
+                self.refresh_switcher_live();
+            }
+        }
+        for (tool_id, profile_id) in crate::tray::take_pending_switches() {
+            if let Some(tool) = SwitchTool::from_id(&tool_id) {
+                self.switch_provider(tool, &profile_id);
             }
         }
         if crate::tray::OPEN_SETTINGS_FLAG.swap(false, Ordering::SeqCst) {
@@ -1065,6 +1691,111 @@ impl TokenHudApp {
             });
         }
 
+        while let Ok((pid, res)) = self.probe_rx.try_recv() {
+            self.switcher_probing_ids.remove(&pid);
+            self.switcher_probe_results.insert(pid, res);
+        }
+
+        while let Ok(res) = self.models_fetch_rx.try_recv() {
+            self.switcher_editor.is_fetching_models = false;
+            match res {
+                Ok(models) => {
+                    let count = models.len();
+                    if self.switcher_editor.model.trim().is_empty() {
+                        if let Some(first) = models.first() {
+                            self.switcher_editor.model = first.clone();
+                        }
+                    }
+                    self.switcher_editor.fetched_models = models;
+                    self.switcher_editor.fetch_models_status = Some((
+                        true,
+                        if lang.is_en() {
+                            format!("Fetched {} model(s). Click any chip below to fill.", count)
+                        } else {
+                            format!("已获取 {} 个模型，点击下方标签即可填入。", count)
+                        },
+                    ));
+                }
+                Err(e) => {
+                    self.switcher_editor.fetch_models_status = Some((
+                        false,
+                        if lang.is_en() {
+                            format!("Failed to fetch models: {}", e)
+                        } else {
+                            format!("获取模型失败: {}", e)
+                        },
+                    ));
+                }
+            }
+        }
+
+        let mut restart_target: Option<PathBuf> = None;
+        while let Ok(ev) = self.update_rx.try_recv() {
+            match ev {
+                crate::updater::UpdateEvent::CheckDone { manual, result } => {
+                    self.config.last_update_check_ts = Some(chrono::Utc::now().timestamp());
+                    self.config.save();
+                    match result {
+                        Ok(crate::updater::UpdateCheckOutcome::Available(info)) => {
+                            let is_skipped = !manual
+                                && self.config.skipped_update_version.as_deref()
+                                    == Some(info.tag_name.as_str());
+                            if is_skipped {
+                                self.update_state = crate::updater::UpdateState::Idle;
+                            } else {
+                                self.update_state = crate::updater::UpdateState::Available(info);
+                                self.sync_tray_menu();
+                            }
+                        }
+                        Ok(crate::updater::UpdateCheckOutcome::UpToDate { latest_tag }) => {
+                            self.update_state = if manual {
+                                crate::updater::UpdateState::UpToDate { latest_tag }
+                            } else {
+                                crate::updater::UpdateState::Idle
+                            };
+                        }
+                        Err(message) => {
+                            if manual {
+                                self.update_state = crate::updater::UpdateState::Error {
+                                    info: None,
+                                    message,
+                                };
+                            }
+                        }
+                    }
+                }
+                crate::updater::UpdateEvent::Downloading { downloaded, total } => {
+                    if let Some(info) = self.update_state.info().cloned() {
+                        self.update_state = crate::updater::UpdateState::Downloading {
+                            info,
+                            downloaded,
+                            total,
+                        };
+                    }
+                }
+                crate::updater::UpdateEvent::Extracting => {
+                    if let Some(info) = self.update_state.info().cloned() {
+                        self.update_state = crate::updater::UpdateState::Extracting { info };
+                    }
+                }
+                crate::updater::UpdateEvent::Replacing => {
+                    if let Some(info) = self.update_state.info().cloned() {
+                        self.update_state = crate::updater::UpdateState::Replacing { info };
+                    }
+                }
+                crate::updater::UpdateEvent::ReadyToRestart { exe_path } => {
+                    restart_target = Some(exe_path);
+                }
+                crate::updater::UpdateEvent::Failed { message } => {
+                    let info = self.update_state.info().cloned();
+                    self.update_state = crate::updater::UpdateState::Error { info, message };
+                }
+            }
+        }
+        if let Some(exe_path) = restart_target {
+            self.complete_update_and_restart(&exe_path);
+        }
+
         // 4. 文件写入事件驱动增量同步 (Windows ReadDirectoryChangesW / Linux inotify 生效时零空闲轮询，仅在事件触发或跨零点时同步)
         let watcher_active = self.db_watcher.as_ref().is_some_and(|w| w.is_watching());
         let file_event_triggered = self.db_watcher.as_ref().is_some_and(|w| w.take_change());
@@ -1185,16 +1916,50 @@ mod tests {
                     app.config.view_mode = mode.to_string();
                     app.flyout_pinned = true;
                     app.cost_dropdown_open = true;
-                    for f_tab in 0..3 {
+                    for f_tab in 0..4 {
                         app.flyout_tab = f_tab;
                         let _ = ctx.run(Default::default(), |ctx| app.ui(ctx));
                     }
                     app.flyout_pinned = false;
                     app.cost_dropdown_open = mode == "cost";
-                    for s_tab in 0..6 {
+                    for s_tab in 0..7 {
                         app.settings_tab = s_tab;
                         app.drilldown_by_model = s_tab % 2 == 0;
                         app.project_view_sessions = s_tab % 2 == 1;
+                        if s_tab == 6 {
+                            let mut snap_claude = crate::switcher::LiveConfigSnapshot::empty(
+                                crate::switcher::SwitchTool::Claude,
+                                true,
+                                Vec::new(),
+                            );
+                            snap_claude.summary = "Smoke Live".to_string();
+                            app.switcher_live_cache
+                                .insert("claude".to_string(), snap_claude);
+                            let snap_qwen = crate::switcher::LiveConfigSnapshot::empty(
+                                crate::switcher::SwitchTool::Qwen,
+                                true,
+                                Vec::new(),
+                            );
+                            app.switcher_live_cache
+                                .insert("qwen".to_string(), snap_qwen);
+
+                            let mut sample = crate::switcher::ProviderProfile::new(
+                                crate::switcher::SwitchTool::Claude,
+                                "Smoke Relay",
+                            );
+                            sample.id = "smoke-sample".to_string();
+                            sample.base_url = "https://relay.example.com".to_string();
+                            sample.api_key = "sk-smoke-123456".to_string();
+                            sample.model = "claude-sonnet-4-6".to_string();
+                            app.provider_store.upsert(sample);
+                            app.switcher_editor.open = true;
+                            app.switcher_editor.fetched_models = vec![
+                                "claude-sonnet-4-6".to_string(),
+                                "claude-opus-4-6".to_string(),
+                            ];
+                        } else {
+                            app.switcher_editor.open = false;
+                        }
                         let _ = ctx.run(Default::default(), |ctx| app.ui(ctx));
                     }
                     assert!(
@@ -1227,6 +1992,25 @@ mod tests {
         app.cost_dropdown_open = false;
         let _ = ctx.run(Default::default(), |ctx| app.ui(ctx));
         app.config.click_through = false;
+
+        // 冒烟覆盖更新提示横幅与设置卡片
+        app.show_settings_window = true;
+        app.settings_tab = 3;
+        app.update_state = crate::updater::UpdateState::Available(crate::updater::ReleaseInfo {
+            tag_name: "v9.9.9".to_string(),
+            name: "v9.9.9 Smoke".to_string(),
+            body: "- Smoke note 1\n- Smoke note 2".to_string(),
+            html_url: crate::updater::RELEASES_PAGE_URL.to_string(),
+            asset: Some(crate::updater::ReleaseAsset {
+                name: "ai-token-hud-v9.9.9-windows-x64.zip".to_string(),
+                download_url: "https://example.com/smoke.zip".to_string(),
+                size: 10_485_760,
+            }),
+        });
+        for lang_code in ["zh", "en"] {
+            app.config.language = lang_code.to_string();
+            let _ = ctx.run(Default::default(), |ctx| app.ui(ctx));
+        }
     }
 
     #[test]

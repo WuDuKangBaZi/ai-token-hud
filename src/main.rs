@@ -18,6 +18,8 @@ mod win_fx;
 mod hotkeys;
 mod http_client;
 mod project_stats;
+mod switcher;
+mod updater;
 mod ui;
 mod app;
 
@@ -170,7 +172,7 @@ fn cli_ipc_command(args: &[String]) -> Option<String> {
         return Some("HIDE".to_string());
     }
     if let Some(i) = args.iter().position(|a| a == "--settings") {
-        let tab = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0).min(5);
+        let tab = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0).min(6);
         return Some(format!("SETTINGS:{tab}"));
     }
     None
@@ -180,11 +182,17 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let ipc_cmd = cli_ipc_command(&args);
 
-    let _single_instance = match win_fx::try_acquire_single_instance_with_cmd(ipc_cmd.as_deref()) {
+    if !cfg!(test) {
+        updater::cleanup_old_binary_on_startup();
+    }
+
+    let single_instance = match win_fx::try_acquire_single_instance_with_cmd(ipc_cmd.as_deref()) {
         Some(g) => g,
         None => return,
     };
+    win_fx::hold_single_instance(single_instance);
     if ipc_cmd.as_deref() == Some("HIDE") {
+        win_fx::release_single_instance();
         return;
     }
 

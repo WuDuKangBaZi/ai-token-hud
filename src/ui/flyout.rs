@@ -82,9 +82,13 @@ pub fn render_flyout(app: &mut TokenHudApp, ui: &mut egui::Ui, ctx: &egui::Conte
                     (0usize, lang.tr("多周期矩阵", "Period Matrix")),
                     (1usize, lang.tr("今日分布", "Today Split")),
                     (2usize, lang.tr("实时请求流", "Live Stream")),
+                    (3usize, lang.tr("渠道切换", "Switch")),
                 ] {
                     if pill_tab(ui, app.flyout_tab == idx, label, t).clicked() {
                         app.flyout_tab = idx;
+                        if idx == 3 {
+                            app.refresh_switcher_live();
+                        }
                     }
                 }
 
@@ -138,7 +142,8 @@ pub fn render_flyout(app: &mut TokenHudApp, ui: &mut egui::Ui, ctx: &egui::Conte
             match app.flyout_tab {
                 0 => render_period_matrix(app, ui, t),
                 1 => render_today_split(app, ui, t),
-                _ => render_live_stream(app, ui, t),
+                2 => render_live_stream(app, ui, t),
+                _ => render_quick_switch(app, ui, t),
             }
         });
     });
@@ -406,26 +411,28 @@ fn render_today_split(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
         });
 }
 
-/// 子视图 2：实时单次请求流 (拆分为输入 / 输出 / 缓存创建 / 缓存命中 / 速率 / 费用)
+/// 子视图 2：实时单次请求流 (拆分为时间 / 工具 / 模型 / 思考强度 / 输入 / 输出 / 缓存创建 / 缓存命中 / 速率 / 费用)
 fn render_live_stream(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
     let lang = app.config.lang();
     let avail_w = (ui.available_width() - 10.0).max(660.0);
     let gap = 5.0;
-    let w_time = 56.0;
-    let w_tool = 72.0;
-    let w_in = 54.0;
-    let w_out = 50.0;
-    let w_cw = 58.0;
-    let w_cr = 58.0;
-    let w_spd = 60.0;
-    let w_cost = 72.0;
-    let w_model = (avail_w - w_time - w_tool - w_in - w_out - w_cw - w_cr - w_spd - w_cost - gap * 8.0).max(110.0);
+    let w_time = 54.0;
+    let w_tool = 66.0;
+    let w_effort = 52.0;
+    let w_in = 52.0;
+    let w_out = 48.0;
+    let w_cw = 54.0;
+    let w_cr = 54.0;
+    let w_spd = 58.0;
+    let w_cost = 70.0;
+    let w_model = (avail_w - w_time - w_tool - w_effort - w_in - w_out - w_cw - w_cr - w_spd - w_cost - gap * 9.0).max(110.0);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
         render_cell(ui, w_time, 18.0, RichText::new(lang.tr("时间", "Time")).size(10.3).strong().color(t.text_muted), false, None);
         render_cell(ui, w_tool, 18.0, RichText::new(lang.tr("工具", "Tool")).size(10.3).strong().color(t.text_muted), false, None);
         render_cell(ui, w_model, 18.0, RichText::new(lang.tr("模型", "Model")).size(10.3).strong().color(t.text_muted), false, None);
+        render_cell(ui, w_effort, 18.0, RichText::new(lang.tr("思考强度", "Effort")).size(10.3).strong().color(t.text_muted), false, None);
         render_cell(ui, w_in, 18.0, RichText::new(lang.tr("输入", "Input")).size(10.3).strong().color(t.text_muted), true, None);
         render_cell(ui, w_out, 18.0, RichText::new(lang.tr("输出", "Output")).size(10.3).strong().color(t.text_muted), true, None);
         render_cell(ui, w_cw, 18.0, RichText::new(lang.tr("缓存创建", "C.Write")).size(10.3).strong().color(t.text_muted), true, None);
@@ -442,6 +449,21 @@ fn render_live_stream(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
             RichText::new("—").font(theme::mono(10.5)).color(t.text_dim)
         } else {
             RichText::new(StatsEngine::format_compact(val)).font(theme::mono(10.6)).color(active_col)
+        }
+    };
+
+    let fmt_effort = |raw_eff: &str| -> (String, egui::Color32, bool) {
+        let norm = StatsEngine::normalize_effort(raw_eff);
+        match norm.as_str() {
+            "" => ("—".to_string(), t.text_dim, false),
+            "none" => (lang.tr("关闭", "Off").to_string(), t.text_dim, false),
+            "minimal" => (lang.tr("极低", "Min").to_string(), t.text_muted, false),
+            "low" => (lang.tr("低", "Low").to_string(), t.success, true),
+            "medium" => (lang.tr("中", "Med").to_string(), t.accent, true),
+            "high" => (lang.tr("高", "High").to_string(), t.warning, true),
+            "xhigh" => (lang.tr("极高", "XHigh").to_string(), t.purple, true),
+            "max" => (lang.tr("最大", "Max").to_string(), t.danger, true),
+            other => (other.to_string(), t.text_secondary, false),
         }
     };
 
@@ -468,6 +490,12 @@ fn render_live_stream(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
                     let tc = theme::tool_color(&r.app_type);
                     let short_m = StatsEngine::short_model_name(&r.model);
                     let mc = theme::model_color(&short_m);
+                    let effort_raw = if !r.reasoning_effort.is_empty() {
+                        r.reasoning_effort.clone()
+                    } else {
+                        StatsEngine::extract_effort_from_model(&r.model)
+                    };
+                    let (effort_lbl, effort_col, effort_strong) = fmt_effort(&effort_raw);
                     let cost_usd = app.config.effective_cost(&r.model, r.total_cost_usd, r.usage());
                     let spd_str = TokenCollector::request_speed(r.output_tokens, r.latency_ms)
                         .map(|s| format!("{:.0} T/s", s))
@@ -480,8 +508,9 @@ fn render_live_stream(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
                         render_cell(ui, w_tool, 19.0, RichText::new(tool_name).size(10.8).strong().color(tc), false, None);
                         let tip = if lang.is_en() {
                             format!(
-                                "Model: {}\nIn: {} | Out: {}\nCache Write: {} | Cache Read: {}\nTotal: {}",
+                                "Model: {}\nEffort: {}\nIn: {} | Out: {}\nCache Write: {} | Cache Read: {}\nTotal: {}",
                                 r.model,
+                                effort_lbl,
                                 crate::config::format_int_commas(r.input_tokens),
                                 crate::config::format_int_commas(r.output_tokens),
                                 crate::config::format_int_commas(r.cache_creation_tokens),
@@ -490,8 +519,9 @@ fn render_live_stream(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
                             )
                         } else {
                             format!(
-                                "模型: {}\n输入: {} | 输出: {}\n缓存创建: {} | 缓存命中: {}\n总计: {}",
+                                "模型: {}\n思考强度: {}\n输入: {} | 输出: {}\n缓存创建: {} | 缓存命中: {}\n总计: {}",
                                 r.model,
+                                effort_lbl,
                                 crate::config::format_int_commas(r.input_tokens),
                                 crate::config::format_int_commas(r.output_tokens),
                                 crate::config::format_int_commas(r.cache_creation_tokens),
@@ -500,6 +530,12 @@ fn render_live_stream(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
                             )
                         };
                         render_cell(ui, w_model, 19.0, RichText::new(&short_m).size(10.8).strong().color(mc), false, Some(&tip));
+                        let eff_rt = if effort_strong {
+                            RichText::new(&effort_lbl).size(10.5).strong().color(effort_col)
+                        } else {
+                            RichText::new(&effort_lbl).size(10.5).color(effort_col)
+                        };
+                        render_cell(ui, w_effort, 19.0, eff_rt, false, None);
                         render_cell(ui, w_in, 19.0, fmt_tok(r.input_tokens, t.accent), true, None);
                         render_cell(ui, w_out, 19.0, fmt_tok(r.output_tokens, t.text_primary), true, None);
                         render_cell(ui, w_cw, 19.0, fmt_tok(r.cache_creation_tokens, t.purple), true, None);
@@ -536,4 +572,148 @@ fn render_live_stream(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
                 }
             }
         });
+}
+
+/// 子视图 3：Flyout 面板快速本地渠道切换
+fn render_quick_switch(app: &mut TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
+    use crate::switcher::SwitchTool;
+    let lang = app.config.lang();
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(lang.tr(
+                "点击渠道胶囊即可直接修改本地配置文件（新开会话生效）",
+                "Click a profile pill to write local CLI config directly (restart CLI session)",
+            ))
+            .size(11.0)
+            .color(t.text_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icons::action_button(
+                ui,
+                Icon::Swap,
+                lang.tr("管理与导入", "Manage / Import"),
+                t.accent,
+                t.card_bg,
+                t.row_hover,
+                t.border_subtle,
+                t.control_rounding,
+            )
+            .clicked()
+            {
+                app.show_settings_window = true;
+                app.settings_tab = 6;
+                app.refresh_switcher_live();
+            }
+        });
+    });
+
+    if let Some((ok, msg)) = &app.switcher_status {
+        ui.add_space(4.0);
+        let col = if *ok { t.success } else { t.danger };
+        ui.label(RichText::new(msg).size(10.8).color(col));
+    }
+
+    ui.add_space(6.0);
+
+    let tools = app.installed_switch_tools();
+
+    let mut switch_action: Option<(SwitchTool, String)> = None;
+    let mut capture_action: Option<SwitchTool> = None;
+
+    if tools.is_empty() {
+        Frame::none()
+            .fill(t.card_bg)
+            .stroke(Stroke::new(1.0, t.border_subtle))
+            .rounding(Rounding::same(t.card_rounding))
+            .inner_margin(Margin::symmetric(12.0, 12.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(lang.tr(
+                        "本机暂未检测到已安装的受支持工具（未安装的工具已自动隐藏）。",
+                        "No supported tools detected on this machine (uninstalled tools are hidden).",
+                    ))
+                    .size(11.5)
+                    .color(t.text_muted),
+                );
+            });
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("flyout_quick_switch_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for tool in tools {
+                let tool_col = crate::ui::switcher_page::tool_accent_color(tool);
+                let live_opt = app.switcher_live_cache.get(tool.id());
+                let active_id = app.provider_store.active_id(tool).map(|s| s.to_string());
+                let profiles: Vec<(String, String, bool)> = app
+                    .provider_store
+                    .profiles_for(tool)
+                    .into_iter()
+                    .map(|p| (p.id.clone(), p.name.clone(), p.is_official))
+                    .collect();
+
+                Frame::none()
+                    .fill(t.card_bg)
+                    .stroke(Stroke::new(1.0, t.border_subtle))
+                    .rounding(Rounding::same(t.card_rounding))
+                    .inner_margin(Margin::symmetric(10.0, 7.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(dot_r.center(), 3.5, tool_col);
+                            ui.label(RichText::new(tool.display_name()).size(11.8).strong().color(t.text_primary));
+                            if let Some(live) = live_opt {
+                                if !live.summary.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("· {}", live.summary))
+                                            .font(theme::mono(10.3))
+                                            .color(t.text_dim),
+                                    );
+                                }
+                                if live.local_proxy_detected {
+                                    pill_badge(ui, "127.0.0.1", t.warning, t);
+                                }
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            if profiles.is_empty() {
+                                if pill_tab(ui, false, lang.tr("+ 捕获当前配置", "+ Capture Live"), t).clicked() {
+                                    capture_action = Some(tool);
+                                }
+                            } else {
+                                for (pid, pname, is_off) in &profiles {
+                                    let is_act = active_id.as_deref() == Some(pid.as_str());
+                                    let lbl = if is_act {
+                                        format!("✓ {}", pname)
+                                    } else if *is_off {
+                                        format!("◎ {}", pname)
+                                    } else {
+                                        pname.clone()
+                                    };
+                                    if pill_tab(ui, is_act, &lbl, t).clicked() {
+                                        switch_action = Some((tool, pid.clone()));
+                                    }
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(5.0);
+            }
+        });
+
+    if let Some((tool, pid)) = switch_action {
+        app.switch_provider(tool, &pid);
+    }
+    if let Some(tool) = capture_action {
+        app.capture_live_provider(tool);
+    }
 }

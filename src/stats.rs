@@ -877,6 +877,66 @@ impl StatsEngine {
         result
     }
 
+    /// 规范化思考/推理强度档位标识（统一不同工具的写法）
+    pub fn normalize_effort(raw: &str) -> String {
+        let s = raw.trim().to_lowercase();
+        if s.is_empty() {
+            return String::new();
+        }
+        match s.as_str() {
+            "minimal" | "min" => "minimal".to_string(),
+            "low" => "low".to_string(),
+            "medium" | "med" | "mid" => "medium".to_string(),
+            "high" => "high".to_string(),
+            "xhigh" | "extra-high" | "extra_high" | "extrahigh" | "very-high" | "very_high" | "veryhigh" => {
+                "xhigh".to_string()
+            }
+            "max" | "maximum" => "max".to_string(),
+            "none" | "off" | "0" => "none".to_string(),
+            _ => s,
+        }
+    }
+
+    /// 从模型标识中提取尾部思考/推理强度档位（如 `gemini-4-neon-medium` -> `medium`、`Gemini 3.8 Flash (High)` -> `high`）
+    pub fn extract_effort_from_model(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        // 1. 括号形式，如 "Gemini 3.8 Flash (High)" / "Gemini 4 Neon (Medium)"
+        if let Some(open) = trimmed.rfind('(') {
+            if let Some(close) = trimmed[open + 1..].find(')') {
+                let inside = &trimmed[open + 1..open + 1 + close];
+                let norm = Self::normalize_effort(inside);
+                if matches!(norm.as_str(), "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "none") {
+                    return norm;
+                }
+            }
+        }
+        // 2. 连字符后缀形式，与 strip_effort_suffixes 保持一致并保护 yi-medium / mistral-medium
+        let name = trimmed.split('/').last().unwrap_or(trimmed).trim();
+        let lower = name.to_lowercase().replace('_', "-").replace(' ', "-");
+        const EFFORT_MAP: &[(&str, &str)] = &[
+            ("-extra-high", "xhigh"),
+            ("-very-high", "xhigh"),
+            ("-xhigh", "xhigh"),
+            ("-high", "high"),
+            ("-medium", "medium"),
+            ("-med", "medium"),
+            ("-low", "low"),
+            ("-minimal", "minimal"),
+            ("-max", "max"),
+        ];
+        for (suf, norm) in EFFORT_MAP {
+            if let Some(base) = lower.strip_suffix(suf) {
+                if !base.is_empty() && (base.contains('-') || base.chars().any(|c| c.is_ascii_digit())) {
+                    return (*norm).to_string();
+                }
+            }
+        }
+        String::new()
+    }
+
     /// 剥离模型标识尾部的思考/推理档位后缀 (如 `-high`, `-xhigh`, `-medium`, `-low`, `-minimal`)
     pub fn strip_effort_suffixes(s: &str) -> String {
         const EFFORT_SUFFIXES: &[&str] = &[
@@ -1355,6 +1415,7 @@ mod tests {
             session_id: "s1".into(),
             app_type: "claude".into(),
             model: "claude-opus-5-5".into(),
+            reasoning_effort: String::new(),
             input_tokens: 1000,
             output_tokens: 500,
             cache_read_tokens: 0,
@@ -1369,6 +1430,7 @@ mod tests {
             session_id: "s2".into(),
             app_type: "agy".into(),
             model: "gemini-4-neon".into(),
+            reasoning_effort: String::new(),
             input_tokens: 2000,
             output_tokens: 500,
             cache_read_tokens: 0,
@@ -1400,5 +1462,18 @@ mod tests {
             StatsEngine::strip_effort_suffixes("gemini-4-hydrogen-tiered"),
             "gemini-4-hydrogen"
         );
+    }
+
+    #[test]
+    fn test_effort_normalization_and_model_extraction() {
+        assert_eq!(StatsEngine::normalize_effort("Medium"), "medium");
+        assert_eq!(StatsEngine::normalize_effort("extra_high"), "xhigh");
+        assert_eq!(StatsEngine::normalize_effort("MAX"), "max");
+        assert_eq!(StatsEngine::extract_effort_from_model("gemini-4-neon-medium"), "medium");
+        assert_eq!(StatsEngine::extract_effort_from_model("gemini-4-hydrogen-tiered-high"), "high");
+        assert_eq!(StatsEngine::extract_effort_from_model("gemini-4-hydrogen-xhigh"), "xhigh");
+        assert_eq!(StatsEngine::extract_effort_from_model("Gemini 3.8 Flash (High)"), "high");
+        assert_eq!(StatsEngine::extract_effort_from_model("yi-medium"), "");
+        assert_eq!(StatsEngine::extract_effort_from_model("claude-opus-5-5"), "");
     }
 }

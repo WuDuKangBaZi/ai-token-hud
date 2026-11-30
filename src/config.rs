@@ -178,6 +178,15 @@ pub struct HudConfig {
     /// 在「仅金额」模式下悬停 HUD 是否自动展开遥测面板 (默认关闭以防鼠标路过误触放大)
     #[serde(default)]
     pub hover_expand_flyout: bool,
+    /// 启动时是否在后台自动检查 GitHub Releases 新版本 (带 6 小时冷却防限流)
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+    /// 用户选择跳过的更新版本号 (例如 "v0.3.1")
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
+    /// 上次自动/手动检查更新的 Unix 秒级时间戳
+    #[serde(default)]
+    pub last_update_check_ts: Option<i64>,
     pub visible_tools: HashMap<String, bool>,
     pub custom_pricing: HashMap<String, ModelPrice>,
 }
@@ -218,6 +227,9 @@ impl Default for HudConfig {
             flyout_height: default_flyout_height(),
             total_scope: default_total_scope(),
             hover_expand_flyout: false,
+            auto_check_update: true,
+            skipped_update_version: None,
+            last_update_check_ts: None,
             visible_tools,
             custom_pricing: HashMap::new(),
         }
@@ -931,6 +943,9 @@ mod tests {
         assert!(parsed.global_hotkeys_enabled);
         assert!(parsed.edge_snap);
         assert!(!parsed.hover_expand_flyout);
+        assert!(parsed.auto_check_update);
+        assert!(parsed.skipped_update_version.is_none());
+        assert!(parsed.last_update_check_ts.is_none());
         assert_eq!(parsed.resolved_dock_position(), "top_center");
         assert_eq!(parsed.resolved_total_scope(), "all");
         assert!((parsed.clamped_flyout_height() - 330.0).abs() < 1e-6);

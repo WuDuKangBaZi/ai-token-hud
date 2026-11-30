@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedUrl {
@@ -86,9 +87,13 @@ impl Drop for WinHttpHandle {
     }
 }
 
-/// 通过 Windows 原生 WinHTTP 接口执行 HTTPS/HTTP GET 请求，不启动任何外部子进程
+/// 通过 Windows 原生 WinHTTP 接口执行带自定义请求头的 HTTPS/HTTP GET 请求，不启动任何外部子进程
 #[cfg(target_os = "windows")]
-pub fn get_bytes(url: &str, timeout_secs: u32) -> Result<Vec<u8>, String> {
+pub fn get_bytes_with_headers(
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout_secs: u32,
+) -> Result<Vec<u8>, String> {
     use core::ffi::c_void;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::GetLastError;
@@ -169,7 +174,22 @@ pub fn get_bytes(url: &str, timeout_secs: u32) -> Result<Vec<u8>, String> {
             std::mem::size_of::<u32>() as u32,
         );
 
-        if WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0 {
+        let headers_joined: String = headers
+            .iter()
+            .filter(|(k, _)| !k.trim().is_empty())
+            .map(|(k, v)| format!("{}: {}\r\n", k.trim(), v.trim()))
+            .collect();
+        let headers_w = if headers_joined.is_empty() {
+            None
+        } else {
+            Some(to_wide(&headers_joined))
+        };
+        let (hdr_ptr, hdr_len) = match &headers_w {
+            Some(w) => (w.as_ptr(), (w.len().saturating_sub(1)) as u32),
+            None => (null(), 0),
+        };
+
+        if WinHttpSendRequest(request.0, hdr_ptr, hdr_len, null(), 0, 0, 0) == 0 {
             return Err(format!("发送请求失败 ({}): 错误码 {}", url, GetLastError()));
         }
         if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
@@ -248,9 +268,13 @@ fn env_proxy_for(is_https: bool) -> Option<String> {
     None
 }
 
-/// 通过纯 Rust ureq + rustls 执行 HTTPS/HTTP GET 请求，不依赖系统 OpenSSL 开发库或外部子进程
+/// 通过纯 Rust ureq + rustls 执行带自定义请求头的 HTTPS/HTTP GET 请求，不依赖系统 OpenSSL 开发库或外部子进程
 #[cfg(target_os = "linux")]
-pub fn get_bytes(url: &str, timeout_secs: u32) -> Result<Vec<u8>, String> {
+pub fn get_bytes_with_headers(
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout_secs: u32,
+) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::time::Duration;
 
@@ -268,7 +292,13 @@ pub fn get_bytes(url: &str, timeout_secs: u32) -> Result<Vec<u8>, String> {
     }
 
     let agent = builder.build();
-    let resp = match agent.get(url).call() {
+    let mut req = agent.get(url);
+    for (k, v) in headers {
+        if !k.trim().is_empty() {
+            req = req.set(k.trim(), v.trim());
+        }
+    }
+    let resp = match req.call() {
         Ok(r) => r,
         Err(ureq::Error::Status(code, _)) => {
             return Err(format!("HTTP 请求返回状态码 {}: {}", code, url));
@@ -303,9 +333,482 @@ pub fn get_bytes(url: &str, timeout_secs: u32) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-pub fn get_bytes(_url: &str, _timeout_secs: u32) -> Result<Vec<u8>, String> {
+pub fn get_bytes_with_headers(
+    _url: &str,
+    _headers: &[(&str, &str)],
+    _timeout_secs: u32,
+) -> Result<Vec<u8>, String> {
     let _ = MAX_RESPONSE_BYTES;
     Err("HTTP client is only implemented on Windows and Linux".to_string())
+}
+
+pub fn get_bytes(url: &str, timeout_secs: u32) -> Result<Vec<u8>, String> {
+    get_bytes_with_headers(url, &[], timeout_secs)
+}
+
+/// 流式下载二进制文件到指定路径，并节流回调 `(已下载字节, 总字节数)`（支持 HTTPS 重定向）
+#[cfg(target_os = "windows")]
+pub fn download_to_file_with_progress<F>(
+    url: &str,
+    headers: &[(&str, &str)],
+    dest: &std::path::Path,
+    timeout_secs: u32,
+    max_bytes: usize,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    use core::ffi::c_void;
+    use std::io::Write;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+        WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_CONTENT_LENGTH,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    let parsed = parse_http_url(url)?;
+    let agent = to_wide(concat!("AI-Token-HUD/", env!("CARGO_PKG_VERSION")));
+    let host_w = to_wide(&parsed.host);
+    let method_w = to_wide("GET");
+    let path_w = to_wide(&parsed.path_and_query);
+
+    let res: Result<u64, String> = unsafe {
+        let mut h_session = WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        );
+        if h_session.is_null() {
+            h_session = WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                null(),
+                null(),
+                0,
+            );
+        }
+        if h_session.is_null() {
+            return Err(format!("WinHttpOpen 失败 (错误码 {})", GetLastError()));
+        }
+        let session = WinHttpHandle(h_session);
+
+        let timeout_ms = (timeout_secs.clamp(5, 600) as i32) * 1000;
+        let _ = WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+        let h_connect = WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0);
+        if h_connect.is_null() {
+            return Err(format!("连接主机失败 ({}): 错误码 {}", parsed.host, GetLastError()));
+        }
+        let connect = WinHttpHandle(h_connect);
+
+        let flags = if parsed.is_https { WINHTTP_FLAG_SECURE } else { 0 };
+        let h_request = WinHttpOpenRequest(
+            connect.0,
+            method_w.as_ptr(),
+            path_w.as_ptr(),
+            null(),
+            null(),
+            null(),
+            flags,
+        );
+        if h_request.is_null() {
+            return Err(format!("创建下载请求失败: 错误码 {}", GetLastError()));
+        }
+        let request = WinHttpHandle(h_request);
+
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        let _ = WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redirect_policy as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let headers_joined: String = headers
+            .iter()
+            .filter(|(k, _)| !k.trim().is_empty())
+            .map(|(k, v)| format!("{}: {}\r\n", k.trim(), v.trim()))
+            .collect();
+        let headers_w = if headers_joined.is_empty() {
+            None
+        } else {
+            Some(to_wide(&headers_joined))
+        };
+        let (hdr_ptr, hdr_len) = match &headers_w {
+            Some(w) => (w.as_ptr(), (w.len().saturating_sub(1)) as u32),
+            None => (null(), 0),
+        };
+
+        if WinHttpSendRequest(request.0, hdr_ptr, hdr_len, null(), 0, 0, 0) == 0 {
+            return Err(format!("发送下载请求失败 ({}): 错误码 {}", url, GetLastError()));
+        }
+        if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
+            return Err(format!("下载接收响应超时或失败 ({}): 错误码 {}", url, GetLastError()));
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status_code as *mut u32).cast::<c_void>(),
+            &mut status_size,
+            null_mut(),
+        ) == 0
+        {
+            return Err(format!("读取 HTTP 状态码失败 ({}): 错误码 {}", url, GetLastError()));
+        }
+        if !(200..300).contains(&status_code) {
+            return Err(format!("下载返回状态码 {}: {}", status_code, url));
+        }
+
+        let mut content_len_u32: u32 = 0;
+        let mut content_len_sz: u32 = std::mem::size_of::<u32>() as u32;
+        let total_opt = if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut content_len_u32 as *mut u32).cast::<c_void>(),
+            &mut content_len_sz,
+            null_mut(),
+        ) != 0 && content_len_u32 > 0
+        {
+            Some(content_len_u32 as u64)
+        } else {
+            None
+        };
+        if let Some(total) = total_opt {
+            if total > max_bytes as u64 {
+                return Err(format!("安装包大小超过 {} MB 上限", max_bytes / (1024 * 1024)));
+            }
+        }
+
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut file = std::fs::File::create(dest)
+            .map_err(|e| format!("创建临时下载文件失败 ({}): {}", dest.display(), e))?;
+        let mut downloaded: u64 = 0;
+        let mut last_reported: u64 = 0;
+
+        on_progress(0, total_opt);
+
+        loop {
+            let mut available: u32 = 0;
+            if WinHttpQueryDataAvailable(request.0, &mut available) == 0 {
+                return Err(format!("读取下载数据大小失败: 错误码 {}", GetLastError()));
+            }
+            if available == 0 {
+                break;
+            }
+            let to_read = (available as usize).min(64 * 1024);
+            if downloaded.saturating_add(to_read as u64) > max_bytes as u64 {
+                return Err(format!("下载体积超过 {} MB 上限", max_bytes / (1024 * 1024)));
+            }
+            let mut buf = vec![0u8; to_read];
+            let mut read: u32 = 0;
+            if WinHttpReadData(
+                request.0,
+                buf.as_mut_ptr().cast::<c_void>(),
+                to_read as u32,
+                &mut read,
+            ) == 0
+            {
+                return Err(format!("读取下载数据流失败: 错误码 {}", GetLastError()));
+            }
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buf[..read as usize])
+                .map_err(|e| format!("写入下载文件失败: {}", e))?;
+            downloaded += read as u64;
+            if downloaded.saturating_sub(last_reported) >= 64 * 1024 {
+                last_reported = downloaded;
+                on_progress(downloaded, total_opt);
+            }
+        }
+
+        file.flush().map_err(|e| format!("刷新下载文件失败: {}", e))?;
+        if downloaded == 0 {
+            return Err("服务端返回空安装包".to_string());
+        }
+        on_progress(downloaded, total_opt);
+        Ok(downloaded)
+    };
+
+    if res.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    res
+}
+
+#[cfg(target_os = "linux")]
+pub fn download_to_file_with_progress<F>(
+    url: &str,
+    headers: &[(&str, &str)],
+    dest: &std::path::Path,
+    timeout_secs: u32,
+    max_bytes: usize,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let parsed = parse_http_url(url)?;
+    let timeout = Duration::from_secs(timeout_secs.clamp(5, 600) as u64);
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout(timeout)
+        .user_agent(concat!("AI-Token-HUD/", env!("CARGO_PKG_VERSION")))
+        .https_only(parsed.is_https);
+
+    if let Some(proxy_url) = env_proxy_for(parsed.is_https) {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+
+    let agent = builder.build();
+    let mut req = agent.get(url);
+    for (k, v) in headers {
+        if !k.trim().is_empty() {
+            req = req.set(k.trim(), v.trim());
+        }
+    }
+
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(format!("下载返回状态码 {}: {}", code, url));
+        }
+        Err(ureq::Error::Transport(t)) => {
+            return Err(format!("下载失败 ({}): {}", url, t));
+        }
+    };
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        return Err(format!("下载返回状态码 {}: {}", status, url));
+    }
+
+    let total_opt = resp
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0);
+    if let Some(total) = total_opt {
+        if total > max_bytes as u64 {
+            return Err(format!("安装包大小超过 {} MB 上限", max_bytes / (1024 * 1024)));
+        }
+    }
+
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = std::fs::File::create(dest)
+        .map_err(|e| format!("创建临时下载文件失败 ({}): {}", dest.display(), e))?;
+    let mut reader = resp.into_reader();
+    let mut buf = [0u8; 32 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut last_reported: u64 = 0;
+
+    on_progress(0, total_opt);
+
+    let res: Result<u64, String> = loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break Ok(downloaded),
+            Ok(n) => {
+                if downloaded.saturating_add(n as u64) > max_bytes as u64 {
+                    break Err(format!("下载体积超过 {} MB 上限", max_bytes / (1024 * 1024)));
+                }
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    break Err(format!("写入下载文件失败: {}", e));
+                }
+                downloaded += n as u64;
+                if downloaded.saturating_sub(last_reported) >= 64 * 1024 {
+                    last_reported = downloaded;
+                    on_progress(downloaded, total_opt);
+                }
+            }
+            Err(e) => break Err(format!("读取下载流失败: {}", e)),
+        }
+    };
+
+    match res {
+        Ok(total_read) if total_read > 0 => {
+            if let Err(e) = file.flush() {
+                let _ = std::fs::remove_file(dest);
+                return Err(format!("刷新下载文件失败: {}", e));
+            }
+            on_progress(total_read, total_opt);
+            Ok(total_read)
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(dest);
+            Err("服务端返回空安装包".to_string())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(dest);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn download_to_file_with_progress<F>(
+    _url: &str,
+    _headers: &[(&str, &str)],
+    _dest: &std::path::Path,
+    _timeout_secs: u32,
+    _max_bytes: usize,
+    _on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let _ = MAX_DOWNLOAD_BYTES;
+    Err("HTTP download is only implemented on Windows and Linux".to_string())
+}
+
+/// 探测渠道接口连通性与首包延迟，返回 `(HTTP状态码, 耗时毫秒)`
+#[cfg(target_os = "windows")]
+pub fn probe_endpoint(base_url: &str, timeout_secs: u32) -> Result<(u16, u64), String> {
+    use core::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    let parsed = parse_http_url(base_url)?;
+    let started = Instant::now();
+    let agent = to_wide(concat!("AI-Token-HUD/", env!("CARGO_PKG_VERSION")));
+    let host_w = to_wide(&parsed.host);
+    let method_w = to_wide("GET");
+    let path_w = to_wide(&parsed.path_and_query);
+
+    unsafe {
+        let mut h_session = WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        );
+        if h_session.is_null() {
+            h_session = WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                null(),
+                null(),
+                0,
+            );
+        }
+        if h_session.is_null() {
+            return Err(format!("WinHttpOpen 失败: {}", GetLastError()));
+        }
+        let session = WinHttpHandle(h_session);
+
+        let timeout_ms = (timeout_secs.clamp(2, 15) as i32) * 1000;
+        let _ = WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+        let h_connect = WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0);
+        if h_connect.is_null() {
+            return Err(format!("连接失败 ({}): 错误码 {}", parsed.host, GetLastError()));
+        }
+        let connect = WinHttpHandle(h_connect);
+
+        let flags = if parsed.is_https { WINHTTP_FLAG_SECURE } else { 0 };
+        let h_request = WinHttpOpenRequest(
+            connect.0,
+            method_w.as_ptr(),
+            path_w.as_ptr(),
+            null(),
+            null(),
+            null(),
+            flags,
+        );
+        if h_request.is_null() {
+            return Err(format!("创建请求失败: {}", GetLastError()));
+        }
+        let request = WinHttpHandle(h_request);
+
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        let _ = WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redirect_policy as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        if WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0 {
+            return Err(format!("连接或 TLS 握手失败: {}", GetLastError()));
+        }
+        if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
+            return Err(format!("请求超时或无响应: {}", GetLastError()));
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status_code as *mut u32).cast::<c_void>(),
+            &mut status_size,
+            null_mut(),
+        ) == 0
+        {
+            return Err(format!("读取状态码失败: {}", GetLastError()));
+        }
+        Ok((status_code as u16, started.elapsed().as_millis() as u64))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_endpoint(base_url: &str, timeout_secs: u32) -> Result<(u16, u64), String> {
+    use std::time::{Duration, Instant};
+
+    let parsed = parse_http_url(base_url)?;
+    let started = Instant::now();
+    let timeout = Duration::from_secs(timeout_secs.clamp(2, 15) as u64);
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout(timeout)
+        .user_agent(concat!("AI-Token-HUD/", env!("CARGO_PKG_VERSION")))
+        .https_only(parsed.is_https);
+
+    if let Some(proxy_url) = env_proxy_for(parsed.is_https) {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+
+    let agent = builder.build();
+    match agent.get(base_url).call() {
+        Ok(r) => Ok((r.status(), started.elapsed().as_millis() as u64)),
+        Err(ureq::Error::Status(code, _)) => Ok((code, started.elapsed().as_millis() as u64)),
+        Err(ureq::Error::Transport(t)) => Err(format!("连接失败: {}", t)),
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn probe_endpoint(base_url: &str, _timeout_secs: u32) -> Result<(u16, u64), String> {
+    let _ = parse_http_url(base_url)?;
+    Err("HTTP probe is only implemented on Windows and Linux".to_string())
 }
 
 #[cfg(test)]
@@ -353,5 +856,6 @@ mod tests {
         assert!(parse_http_url("ftp://example.com/a").is_err());
         assert!(parse_http_url("https:///no-host").is_err());
         assert!(parse_http_url("https://bad:port/test").is_err());
+        assert!(probe_endpoint("ftp://invalid", 2).is_err());
     }
 }

@@ -4,6 +4,7 @@ pub mod flyout;
 pub mod context_menu;
 pub mod analytics;
 pub mod pricing_page;
+pub mod switcher_page;
 pub mod studio;
 
 use eframe::egui;

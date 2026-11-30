@@ -362,6 +362,26 @@ pub fn open_in_file_manager(dir: &Path) {
     }
 }
 
+/// 使用系统默认浏览器打开外部 HTTP/HTTPS 链接
+pub fn open_external_url(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(trimmed).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(trimmed).spawn();
+    }
+}
+
 /// 释放启动期和空闲期未使用的堆/工作集内存
 #[cfg(target_os = "windows")]
 pub fn trim_working_set() {
@@ -423,7 +443,7 @@ pub fn parse_ipc_command(raw: &str) -> Option<IpcCommand> {
     } else if upper == "SETTINGS" {
         Some(IpcCommand::Settings(0))
     } else if let Some(rest) = upper.strip_prefix("SETTINGS:") {
-        let tab = rest.trim().parse::<usize>().ok()?.min(5);
+        let tab = rest.trim().parse::<usize>().ok()?.min(6);
         Some(IpcCommand::Settings(tab))
     } else {
         None
@@ -560,6 +580,23 @@ pub fn try_acquire_single_instance_with_cmd(_ipc_cmd: Option<&str>) -> Option<Si
     Some(SingleInstanceGuard {})
 }
 
+static GLOBAL_SINGLE_INSTANCE: std::sync::Mutex<Option<SingleInstanceGuard>> =
+    std::sync::Mutex::new(None);
+
+/// 将单实例互斥锁守卫交由全局托管（便于自更新重启前主动释放锁）
+pub fn hold_single_instance(guard: SingleInstanceGuard) {
+    if let Ok(mut slot) = GLOBAL_SINGLE_INSTANCE.lock() {
+        *slot = Some(guard);
+    }
+}
+
+/// 主动释放全局单实例互斥锁与 IPC 套接字，避免更新重启时新进程被旧进程拦截
+pub fn release_single_instance() {
+    if let Ok(mut slot) = GLOBAL_SINGLE_INSTANCE.lock() {
+        drop(slot.take());
+    }
+}
+
 /// 尝试抢占全局单实例互斥锁；若已有实例在运行，自动唤醒旧实例窗口并返回 None
 #[allow(dead_code)]
 pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
@@ -604,7 +641,7 @@ pub fn start_ipc_server(ctx: eframe::egui::Context) {
                                 ctx.request_repaint();
                             }
                             IpcCommand::Settings(tab) => {
-                                crate::tray::PENDING_SETTINGS_TAB.store(tab.min(5) as i8, Ordering::SeqCst);
+                                crate::tray::PENDING_SETTINGS_TAB.store(tab.min(6) as i8, Ordering::SeqCst);
                                 crate::tray::show_hud_and_open_settings();
                                 ctx.request_repaint();
                             }
@@ -1165,7 +1202,8 @@ mod tests {
         assert_eq!(parse_ipc_command("flyout"), Some(IpcCommand::Flyout));
         assert_eq!(parse_ipc_command("SETTINGS"), Some(IpcCommand::Settings(0)));
         assert_eq!(parse_ipc_command("SETTINGS:3"), Some(IpcCommand::Settings(3)));
-        assert_eq!(parse_ipc_command("SETTINGS:99"), Some(IpcCommand::Settings(5)));
+        assert_eq!(parse_ipc_command("SETTINGS:6"), Some(IpcCommand::Settings(6)));
+        assert_eq!(parse_ipc_command("SETTINGS:99"), Some(IpcCommand::Settings(6)));
         assert_eq!(parse_ipc_command("unknown"), None);
     }
 

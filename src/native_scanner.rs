@@ -11,7 +11,7 @@ use crate::cache_db::NativeCacheDb;
 use crate::collector::TokenRecord;
 use crate::config::{HudConfig, Usage};
 
-pub(crate) const NATIVE_SCAN_REV: u32 = 3;
+pub(crate) const NATIVE_SCAN_REV: u32 = 4;
 const NATIVE_FLUSH_INTERVAL_SECS: u64 = 10;
 
 /// 单个会话文件的增量解析游标 (支持字节偏移断点续读与累计字段精确求差)
@@ -23,6 +23,8 @@ pub struct FileCursor {
     pub last_byte_offset: u64,
     #[serde(default)]
     pub last_model: String,
+    #[serde(default)]
+    pub last_effort: String,
     #[serde(default)]
     pub last_cwd: String,
     #[serde(default)]
@@ -675,6 +677,7 @@ impl NativeScanner {
             msg_id: String,
             sid: String,
             model: String,
+            effort: String,
             inp: i64,
             out: i64,
             cr: i64,
@@ -720,6 +723,14 @@ impl NativeScanner {
                             .and_then(|m| m.as_str())
                             .unwrap_or("claude-opus-5-5")
                             .to_string();
+                        let effort = v
+                            .get("perTurnEffort")
+                            .or_else(|| v.get("effort"))
+                            .or_else(|| msg.get("effort"))
+                            .and_then(|s| s.as_str())
+                            .map(crate::stats::StatsEngine::normalize_effort)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| crate::stats::StatsEngine::extract_effort_from_model(&model));
                         if let Some(u) = msg.get("usage") {
                             let inp = u.get("input_tokens").and_then(|n| n.as_i64()).unwrap_or(0);
                             let out = u.get("output_tokens").and_then(|n| n.as_i64()).unwrap_or(0);
@@ -737,6 +748,9 @@ impl NativeScanner {
                                 if !msg_id.is_empty() {
                                     if let Some(existing) = pending.iter_mut().rev().find(|p| p.msg_id == msg_id) {
                                         existing.model = model;
+                                        if !effort.is_empty() {
+                                            existing.effort = effort;
+                                        }
                                         existing.inp = inp;
                                         existing.out = out;
                                         existing.cr = cr;
@@ -753,6 +767,7 @@ impl NativeScanner {
                                     msg_id,
                                     sid,
                                     model,
+                                    effort,
                                     inp,
                                     out,
                                     cr,
@@ -789,6 +804,7 @@ impl NativeScanner {
                     session_id: item.sid,
                     app_type: "claude".to_string(),
                     model: item.model,
+                    reasoning_effort: item.effort,
                     input_tokens: item.inp,
                     output_tokens: item.out,
                     cache_read_tokens: item.cr,
@@ -949,6 +965,14 @@ impl NativeScanner {
                 .get("model")
                 .and_then(|m| m.as_str())
                 .unwrap_or("gemini-3.8-flash-high");
+            let effort = v
+                .get("effort")
+                .or_else(|| v.get("reasoning_effort"))
+                .or_else(|| v.get("thinking_level"))
+                .and_then(|s| s.as_str())
+                .map(crate::stats::StatsEngine::normalize_effort)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| crate::stats::StatsEngine::extract_effort_from_model(model));
             let p = config.get_model_price(model);
             let cost = p.cost(Usage {
                 input: inp,
@@ -963,6 +987,7 @@ impl NativeScanner {
                     session_id: conv_id.to_string(),
                     app_type: "agy".to_string(),
                     model: model.to_string(),
+                    reasoning_effort: effort,
                     input_tokens: inp,
                     output_tokens: out,
                     cache_read_tokens: cr,
@@ -1064,6 +1089,7 @@ impl NativeScanner {
         }
         if meta.len() < cursor.last_byte_offset {
             cursor.last_byte_offset = 0;
+            cursor.last_effort.clear();
             cursor.last_total_input = 0;
             cursor.last_total_output = 0;
             cursor.last_total_cache_read = 0;
@@ -1078,6 +1104,7 @@ impl NativeScanner {
         } else {
             cursor.last_model.clone()
         };
+        let mut current_effort = cursor.last_effort.clone();
         let mut current_sid = if !cursor.last_session_id.is_empty() {
             cursor.last_session_id.clone()
         } else {
@@ -1108,6 +1135,24 @@ impl NativeScanner {
                 .and_then(|s| s.as_str())
             {
                 current_model = m.to_string();
+            }
+            if let Some(eff) = payload
+                .get("effort")
+                .or_else(|| payload.get("reasoning_effort"))
+                .or_else(|| {
+                    payload
+                        .get("collaboration_mode")
+                        .and_then(|c| c.get("settings"))
+                        .and_then(|s| s.get("reasoning_effort"))
+                })
+                .or_else(|| v.get("effort"))
+                .or_else(|| v.get("reasoning_effort"))
+                .and_then(|s| s.as_str())
+            {
+                let norm = crate::stats::StatsEngine::normalize_effort(eff);
+                if !norm.is_empty() {
+                    current_effort = norm;
+                }
             }
             if let Some(cwd) = payload.get("cwd").or_else(|| v.get("cwd")).and_then(|s| s.as_str()) {
                 cursor.last_cwd = cwd.to_string();
@@ -1191,6 +1236,11 @@ impl NativeScanner {
                             cache_read: d_cr,
                             cache_write: d_cw,
                         });
+                        let rec_effort = if !current_effort.is_empty() {
+                            current_effort.clone()
+                        } else {
+                            crate::stats::StatsEngine::extract_effort_from_model(&current_model)
+                        };
 
                         scanner.push_record_or_archive(
                             TokenRecord {
@@ -1198,6 +1248,7 @@ impl NativeScanner {
                                 session_id: current_sid.clone(),
                                 app_type: "codex".to_string(),
                                 model: current_model.clone(),
+                                reasoning_effort: rec_effort,
                                 input_tokens: uncached_in,
                                 output_tokens: d_out,
                                 cache_read_tokens: d_cr,
@@ -1243,6 +1294,7 @@ impl NativeScanner {
         cursor.last_byte_offset = current_offset;
         cursor.last_modified_sec = mtime_sec;
         cursor.last_model = current_model;
+        cursor.last_effort = current_effort;
         cursor.last_session_id = current_sid;
         cursor.last_total_input = prev_in;
         cursor.last_total_output = prev_out;
@@ -1380,12 +1432,20 @@ impl NativeScanner {
                                     cache_read: cr,
                                     cache_write: cw,
                                 });
+                                let effort = usage
+                                    .get("reasoningEffort")
+                                    .or_else(|| usage.get("effort"))
+                                    .and_then(|s| s.as_str())
+                                    .map(crate::stats::StatsEngine::normalize_effort)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| crate::stats::StatsEngine::extract_effort_from_model(&model));
                                 self.push_record_or_archive(
                                     TokenRecord {
                                         request_id: format!("copilot_{}_{}", ts, current_offset),
                                         session_id: session_id.to_string(),
                                         app_type: "copilot".to_string(),
                                         model,
+                                        reasoning_effort: effort,
                                         input_tokens: uncached_in,
                                         output_tokens: out,
                                         cache_read_tokens: cr,
@@ -1699,6 +1759,7 @@ mod tests {
             session_id: "s".into(),
             app_type: "claude".into(),
             model: "old".into(),
+            reasoning_effort: String::new(),
             input_tokens: 1,
             output_tokens: 1,
             cache_read_tokens: 0,
@@ -1731,5 +1792,72 @@ mod tests {
         assert!(!scanner.daily_archive.entries.contains_key("2026-01-01|claude|old"));
         assert!(scanner.daily_archive.entries.contains_key("2026-11-24|codex|gpt-5.3-codex"));
         assert!(scanner.today_cache.records.is_empty());
+    }
+
+    #[test]
+    fn test_native_scanners_extract_reasoning_effort() {
+        let dir = std::env::temp_dir().join(format!("ai_token_hud_effort_parse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = HudConfig::default();
+        let mut scanner = NativeScanner::new_ephemeral();
+        let mut recs = Vec::new();
+        let mut c_dirty = false;
+        let mut a_dirty = false;
+
+        // 1. Claude: perTurnEffort / effort
+        let claude_path = dir.join("claude_eff.jsonl");
+        fs::write(
+            &claude_path,
+            concat!(
+                r#"{"type":"user","timestamp":"2026-11-27T10:00:00Z"}"#, "\n",
+                r#"{"type":"assistant","timestamp":"2026-11-27T10:00:02Z","effort":"high","perTurnEffort":"high","sessionId":"s-c","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":50}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        scanner.scan_single_claude_file(&claude_path, &cfg, 0, &mut recs, &mut c_dirty, &mut a_dirty);
+        assert_eq!(recs.last().unwrap().reasoning_effort, "high");
+
+        // 2. Antigravity: model suffix
+        let agy_path = dir.join("transcript.jsonl");
+        fs::write(
+            &agy_path,
+            concat!(
+                r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-27T10:01:00Z","model":"gemini-4-neon-medium","input_tokens":100,"output_tokens":40}"#, "\n",
+            ),
+        )
+        .unwrap();
+        scanner.scan_single_antigravity_file(&agy_path, "conv-1", &cfg, 0, &mut recs, &mut c_dirty, &mut a_dirty);
+        assert_eq!(recs.last().unwrap().reasoning_effort, "medium");
+
+        // 3. Codex: turn_context effort + incremental persistence
+        let codex_path = dir.join("rollout-2026-11-27.jsonl");
+        fs::write(
+            &codex_path,
+            concat!(
+                r#"{"type":"turn_context","timestamp":"2026-11-27T10:02:00Z","payload":{"model":"gpt-6.2-sol","effort":"max"}}"#, "\n",
+                r#"{"type":"event_msg","timestamp":"2026-11-27T10:02:02Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"output_tokens":80}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        scanner.scan_single_codex_file(&codex_path, &cfg, 0, &mut recs, &mut c_dirty, &mut a_dirty);
+        assert_eq!(recs.last().unwrap().reasoning_effort, "max");
+        let codex_key = codex_path.to_string_lossy().to_string();
+        assert_eq!(scanner.state.cursors[&codex_key].last_effort, "max");
+
+        // 4. Copilot: usage.reasoningEffort
+        let copilot_path = dir.join("events.jsonl");
+        fs::write(
+            &copilot_path,
+            concat!(
+                r#"{"type":"session.usage_record","timestamp":"2026-11-27T10:03:00Z","data":{"usage":{"model":"claude-opus-5.5","inputTokens":300,"outputTokens":90,"reasoningEffort":"low"}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        scanner.scan_single_copilot_file(&copilot_path, "cop-1", &cfg, 0, &mut recs, &mut c_dirty, &mut a_dirty);
+        assert_eq!(recs.last().unwrap().reasoning_effort, "low");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

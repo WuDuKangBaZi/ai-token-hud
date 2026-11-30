@@ -14,6 +14,8 @@ pub struct TokenRecord {
     pub session_id: String,
     pub app_type: String,
     pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
@@ -233,6 +235,8 @@ impl TokenCollector {
                     let raw_app: String = row.get::<_, String>(2).unwrap_or_else(|_| "custom".into());
                     let app_type = Self::normalize_app_type(&raw_app);
                     let session_id: String = row.get(11).unwrap_or_default();
+                    let model: String = row.get::<_, String>(3).unwrap_or_else(|_| "unknown".into());
+                    let reasoning_effort = crate::stats::StatsEngine::extract_effort_from_model(&model);
 
                     Ok((
                         rowid,
@@ -240,7 +244,8 @@ impl TokenCollector {
                             request_id: row.get(1).unwrap_or_default(),
                             session_id,
                             app_type,
-                            model: row.get::<_, String>(3).unwrap_or_else(|_| "unknown".into()),
+                            model,
+                            reasoning_effort,
                             input_tokens: input_tok,
                             output_tokens: output_tok,
                             cache_read_tokens: cache_tok,
@@ -362,6 +367,7 @@ mod tests {
             session_id: "s-new".into(),
             app_type: "agy".into(),
             model: "gemini-4-neon".into(),
+            reasoning_effort: String::new(),
             input_tokens: 100,
             output_tokens: 1000,
             cache_read_tokens: 0,
@@ -376,6 +382,7 @@ mod tests {
             session_id: "s-old".into(),
             app_type: "claude".into(),
             model: "claude-opus-5-5".into(),
+            reasoning_effort: String::new(),
             input_tokens: 100,
             output_tokens: 200,
             cache_read_tokens: 0,
@@ -390,6 +397,7 @@ mod tests {
             session_id: "s-new".into(),
             app_type: "agy".into(),
             model: "gemini-4-neon".into(),
+            reasoning_effort: String::new(),
             input_tokens: 100,
             output_tokens: 100,
             cache_read_tokens: 0,

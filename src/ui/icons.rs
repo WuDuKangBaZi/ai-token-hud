@@ -31,6 +31,7 @@ pub enum Icon {
     Globe,
     Sparkles,
     Edit,
+    Swap,
 }
 
 /// 在给定正方形区域中心绘制清晰锐利的 1.5px 线性矢量图标
@@ -270,6 +271,33 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let p2 = c + Vec2::new(s * 0.55, -s * 0.55);
             painter.line_segment([p1, p2], Stroke::new(1.7, color));
             painter.circle_filled(p1, 1.1, color);
+        }
+        Icon::Swap => {
+            let y_top = c.y - s * 0.34;
+            let y_bot = c.y + s * 0.34;
+            let lx = c.x - s * 0.72;
+            let rx = c.x + s * 0.72;
+            let ah = s * 0.30;
+            // 上行：向右箭头
+            painter.line_segment([Pos2::new(lx, y_top), Pos2::new(rx, y_top)], stroke);
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(rx - ah, y_top - ah * 0.85),
+                    Pos2::new(rx, y_top),
+                    Pos2::new(rx - ah, y_top + ah * 0.85),
+                ],
+                stroke,
+            ));
+            // 下行：向左箭头
+            painter.line_segment([Pos2::new(rx, y_bot), Pos2::new(lx, y_bot)], stroke);
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(lx + ah, y_bot - ah * 0.85),
+                    Pos2::new(lx, y_bot),
+                    Pos2::new(lx + ah, y_bot + ah * 0.85),
+                ],
+                stroke,
+            ));
         }
     }
 }

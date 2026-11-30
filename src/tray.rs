@@ -3,7 +3,8 @@ use std::ffi::OsStr;
 #[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, Ordering};
-use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
+use std::sync::Mutex;
+use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::HWND;
@@ -31,6 +32,34 @@ pub static PENDING_VISIBILITY_CMD: AtomicU8 = AtomicU8::new(0);
 /// 非 Windows IPC 打开工作台指定页签 (-1 = 不改页签)
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 pub static PENDING_SETTINGS_TAB: AtomicI8 = AtomicI8::new(-1);
+
+static PENDING_TRAY_SWITCHES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// 供系统托盘构建的「工具 -> 渠道列表」快速切换菜单数据
+#[derive(Debug, Clone)]
+pub struct TrayToolMenu {
+    pub tool_id: String,
+    pub tool_name: String,
+    pub profiles: Vec<(String, String, bool)>,
+}
+
+pub fn take_pending_switches() -> Vec<(String, String)> {
+    if let Ok(mut guard) = PENDING_TRAY_SWITCHES.lock() {
+        std::mem::take(&mut *guard)
+    } else {
+        Vec::new()
+    }
+}
+
+const MENU_ID_UPDATE: &str = "hud::update";
+const MENU_ID_SHOW: &str = "hud::show";
+const MENU_ID_SETTINGS: &str = "hud::settings";
+const MENU_ID_SWITCHER: &str = "hud::switcher";
+const MENU_ID_CLICK_THROUGH: &str = "hud::click_through";
+const MENU_ID_THEME: &str = "hud::theme";
+const MENU_ID_RESET: &str = "hud::reset";
+const MENU_ID_QUIT: &str = "hud::quit";
+const SWITCH_ID_PREFIX: &str = "switch::";
 
 static EGUI_CTX: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
 #[cfg(not(target_os = "windows"))]
@@ -191,15 +220,6 @@ pub fn show_hud_and_open_settings() {
 #[allow(dead_code)]
 pub struct SystemTray {
     _tray: TrayIcon,
-    show_item: MenuItem,
-    click_through_item: MenuItem,
-    theme_item: MenuItem,
-    settings_item: MenuItem,
-    reset_item: MenuItem,
-    quit_item: MenuItem,
-    pub show_item_id: MenuId,
-    pub settings_item_id: MenuId,
-    pub quit_item_id: MenuId,
 }
 
 impl SystemTray {
@@ -207,7 +227,7 @@ impl SystemTray {
         lang: crate::i18n::Lang,
         click_through: bool,
         theme_kind: ThemeKind,
-    ) -> (String, String, String, String, String, String) {
+    ) -> (String, String, String, String, String, String, String) {
         if lang.is_en() {
             let ct = if click_through {
                 "✓ Click-Through Mode (Ctrl+Alt+T)".to_string()
@@ -223,6 +243,7 @@ impl SystemTray {
                 ct,
                 th,
                 "Analytics & Settings Studio".to_string(),
+                "Switch Local Provider".to_string(),
                 "Reset Position to Top Center".to_string(),
                 "Quit AI Token HUD".to_string(),
             )
@@ -241,20 +262,125 @@ impl SystemTray {
                 ct,
                 th,
                 "打开统计与设置工作台".to_string(),
+                "快速切换本地渠道".to_string(),
                 "复位到屏幕顶部居中".to_string(),
                 "退出 AI Token HUD".to_string(),
             )
         }
     }
 
-    pub fn sync_state(&self, lang: crate::i18n::Lang, click_through: bool, theme_kind: ThemeKind) {
-        let (show_l, ct_l, th_l, set_l, rst_l, quit_l) = Self::format_labels(lang, click_through, theme_kind);
-        self.show_item.set_text(show_l);
-        self.click_through_item.set_text(ct_l);
-        self.theme_item.set_text(th_l);
-        self.settings_item.set_text(set_l);
-        self.reset_item.set_text(rst_l);
-        self.quit_item.set_text(quit_l);
+    fn build_menu(
+        lang: crate::i18n::Lang,
+        click_through: bool,
+        theme_kind: ThemeKind,
+        switch_menus: &[TrayToolMenu],
+        available_update: Option<&str>,
+    ) -> Menu {
+        let menu = Menu::new();
+        let (show_l, ct_l, th_l, set_l, sw_l, rst_l, quit_l) =
+            Self::format_labels(lang, click_through, theme_kind);
+
+        if let Some(ver) = available_update {
+            let upd_l = if lang.is_en() {
+                format!("⬆ Update Available {} (Click to Update)", ver)
+            } else {
+                format!("⬆ 发现新版本 {}（点击打开更新）", ver)
+            };
+            let _ = menu.append(&MenuItem::with_id(
+                MenuId::new(MENU_ID_UPDATE),
+                upd_l,
+                true,
+                None,
+            ));
+            let _ = menu.append(&PredefinedMenuItem::separator());
+        }
+
+        let show_item = MenuItem::with_id(MenuId::new(MENU_ID_SHOW), show_l, true, None);
+        let settings_item = MenuItem::with_id(MenuId::new(MENU_ID_SETTINGS), set_l, true, None);
+        let click_through_item =
+            MenuItem::with_id(MenuId::new(MENU_ID_CLICK_THROUGH), ct_l, true, None);
+        let theme_item = MenuItem::with_id(MenuId::new(MENU_ID_THEME), th_l, true, None);
+        let reset_item = MenuItem::with_id(MenuId::new(MENU_ID_RESET), rst_l, true, None);
+        let quit_item = MenuItem::with_id(MenuId::new(MENU_ID_QUIT), quit_l, true, None);
+
+        let switch_submenu = Submenu::new(sw_l, true);
+        if switch_menus.is_empty() {
+            let none_lbl = if lang.is_en() {
+                "(No supported tools installed)"
+            } else {
+                "（未检测到已安装的受支持工具）"
+            };
+            let _ = switch_submenu.append(&MenuItem::new(none_lbl, false, None));
+        }
+        for tm in switch_menus {
+            let active_name = tm
+                .profiles
+                .iter()
+                .find(|(_, _, active)| *active)
+                .map(|(_, name, _)| name.as_str());
+            let tool_label = match active_name {
+                Some(n) => format!("{} · {}", tm.tool_name, n),
+                None => tm.tool_name.clone(),
+            };
+            let tool_sub = Submenu::new(tool_label, true);
+            if tm.profiles.is_empty() {
+                let empty_lbl = if lang.is_en() {
+                    "(No profiles yet)"
+                } else {
+                    "（暂无预设，请打开管理页添加或导入）"
+                };
+                let _ = tool_sub.append(&MenuItem::new(empty_lbl, false, None));
+            } else {
+                for (pid, pname, is_active) in &tm.profiles {
+                    let prefix = if *is_active { "✓ " } else { "   " };
+                    let item_id = MenuId::new(format!("{}{}::{}", SWITCH_ID_PREFIX, tm.tool_id, pid));
+                    let item = MenuItem::with_id(item_id, format!("{}{}", prefix, pname), true, None);
+                    let _ = tool_sub.append(&item);
+                }
+            }
+            let _ = switch_submenu.append(&tool_sub);
+        }
+        let _ = switch_submenu.append(&PredefinedMenuItem::separator());
+        let manage_lbl = if lang.is_en() {
+            "Manage & Import Providers…"
+        } else {
+            "管理与导入本地渠道…"
+        };
+        let _ = switch_submenu.append(&MenuItem::with_id(
+            MenuId::new(MENU_ID_SWITCHER),
+            manage_lbl,
+            true,
+            None,
+        ));
+
+        let _ = menu.append(&show_item);
+        let _ = menu.append(&settings_item);
+        let _ = menu.append(&switch_submenu);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&click_through_item);
+        let _ = menu.append(&theme_item);
+        let _ = menu.append(&reset_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&quit_item);
+        menu
+    }
+
+    pub fn sync_state(
+        &self,
+        lang: crate::i18n::Lang,
+        click_through: bool,
+        theme_kind: ThemeKind,
+        switch_menus: &[TrayToolMenu],
+        available_update: Option<&str>,
+    ) {
+        let menu = Self::build_menu(
+            lang,
+            click_through,
+            theme_kind,
+            switch_menus,
+            available_update,
+        );
+        self._tray.set_menu(Some(Box::new(menu)));
     }
 
     pub fn set_tooltip(&self, tip: &str) {
@@ -266,36 +392,20 @@ impl SystemTray {
         lang: crate::i18n::Lang,
         click_through: bool,
         theme_kind: ThemeKind,
+        switch_menus: &[TrayToolMenu],
+        available_update: Option<&str>,
     ) -> Option<Self> {
         register_context(ctx.clone());
         let (rgba, width, height) = build_app_icon_rgba();
         let icon = tray_icon::Icon::from_rgba(rgba, width, height).ok()?;
 
-        let menu = Menu::new();
-        let (show_l, ct_l, th_l, set_l, rst_l, quit_l) = Self::format_labels(lang, click_through, theme_kind);
-        let show_item = MenuItem::new(show_l, true, None);
-        let click_through_item = MenuItem::new(ct_l, true, None);
-        let theme_item = MenuItem::new(th_l, true, None);
-        let settings_item = MenuItem::new(set_l, true, None);
-        let reset_item = MenuItem::new(rst_l, true, None);
-        let quit_item = MenuItem::new(quit_l, true, None);
-
-        let show_item_id = show_item.id().clone();
-        let ct_id = click_through_item.id().clone();
-        let th_id = theme_item.id().clone();
-        let settings_item_id = settings_item.id().clone();
-        let reset_id = reset_item.id().clone();
-        let quit_item_id = quit_item.id().clone();
-
-        let _ = menu.append(&show_item);
-        let _ = menu.append(&settings_item);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&click_through_item);
-        let _ = menu.append(&theme_item);
-        let _ = menu.append(&reset_item);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&quit_item);
-
+        let menu = Self::build_menu(
+            lang,
+            click_through,
+            theme_kind,
+            switch_menus,
+            available_update,
+        );
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("AI Token HUD")
@@ -303,24 +413,33 @@ impl SystemTray {
             .build()
             .ok()?;
 
-        let show_id = show_item_id.clone();
-        let settings_id = settings_item_id.clone();
-        let quit_id = quit_item_id.clone();
-
         tray_icon::menu::MenuEvent::set_event_handler(Some(move |event: tray_icon::menu::MenuEvent| {
-            if event.id == quit_id {
+            let id_str = event.id.as_ref();
+            if id_str == MENU_ID_QUIT {
                 QUIT_APP_FLAG.store(true, Ordering::SeqCst);
-            } else if event.id == show_id {
+            } else if id_str == MENU_ID_SHOW {
                 toggle_hud_visibility();
-            } else if event.id == ct_id {
+            } else if id_str == MENU_ID_CLICK_THROUGH {
                 TOGGLE_CLICK_THROUGH_FLAG.store(true, Ordering::SeqCst);
-            } else if event.id == th_id {
+            } else if id_str == MENU_ID_THEME {
                 TOGGLE_THEME_FLAG.store(true, Ordering::SeqCst);
-            } else if event.id == settings_id {
+            } else if id_str == MENU_ID_SETTINGS {
                 show_hud_and_open_settings();
-            } else if event.id == reset_id {
+            } else if id_str == MENU_ID_UPDATE {
+                PENDING_SETTINGS_TAB.store(3, Ordering::SeqCst);
+                show_hud_and_open_settings();
+            } else if id_str == MENU_ID_SWITCHER {
+                PENDING_SETTINGS_TAB.store(6, Ordering::SeqCst);
+                show_hud_and_open_settings();
+            } else if id_str == MENU_ID_RESET {
                 RESET_POSITION_FLAG.store(true, Ordering::SeqCst);
                 show_hud();
+            } else if let Some(rest) = id_str.strip_prefix(SWITCH_ID_PREFIX) {
+                if let Some((tool_id, profile_id)) = rest.split_once("::") {
+                    if let Ok(mut guard) = PENDING_TRAY_SWITCHES.lock() {
+                        guard.push((tool_id.to_string(), profile_id.to_string()));
+                    }
+                }
             }
             ctx.request_repaint();
         }));
@@ -335,17 +454,6 @@ impl SystemTray {
             }
         }));
 
-        Some(Self {
-            _tray: tray,
-            show_item,
-            click_through_item,
-            theme_item,
-            settings_item,
-            reset_item,
-            quit_item,
-            show_item_id,
-            settings_item_id,
-            quit_item_id,
-        })
+        Some(Self { _tray: tray })
     }
 }

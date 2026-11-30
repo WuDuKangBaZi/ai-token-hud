@@ -39,6 +39,7 @@ impl NativeCacheDb {
                 last_modified_sec      INTEGER NOT NULL,
                 last_byte_offset       INTEGER NOT NULL,
                 last_model             TEXT NOT NULL,
+                last_effort            TEXT NOT NULL DEFAULT '',
                 last_cwd               TEXT NOT NULL,
                 last_session_id        TEXT NOT NULL,
                 last_total_input       INTEGER NOT NULL,
@@ -83,6 +84,7 @@ impl NativeCacheDb {
                 session_id            TEXT NOT NULL,
                 app_type              TEXT NOT NULL,
                 model                 TEXT NOT NULL,
+                reasoning_effort      TEXT NOT NULL DEFAULT '',
                 input_tokens          INTEGER NOT NULL,
                 output_tokens         INTEGER NOT NULL,
                 cache_read_tokens     INTEGER NOT NULL,
@@ -97,6 +99,9 @@ impl NativeCacheDb {
                 ON today_records(created_at);
             ",
         )?;
+        // 兼容旧版 native_cache.db 自动补列
+        let _ = conn.execute("ALTER TABLE file_cursors ADD COLUMN last_effort TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE today_records ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''", []);
         Ok(Self { conn })
     }
 
@@ -123,7 +128,7 @@ impl NativeCacheDb {
         let mut cursors = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT path, last_modified_sec, last_byte_offset, last_model, last_cwd, last_session_id,
+                "SELECT path, last_modified_sec, last_byte_offset, last_model, last_effort, last_cwd, last_session_id,
                         last_total_input, last_total_output, last_total_cache_read, last_total_cache_write,
                         last_event_ts_ms, last_msg_id, last_turn_start_ms, last_agent_done_ms
                  FROM file_cursors",
@@ -134,16 +139,17 @@ impl NativeCacheDb {
                     last_modified_sec: row.get::<_, i64>(1)?.max(0) as u64,
                     last_byte_offset: row.get::<_, i64>(2)?.max(0) as u64,
                     last_model: row.get(3)?,
-                    last_cwd: row.get(4)?,
-                    last_session_id: row.get(5)?,
-                    last_total_input: row.get(6)?,
-                    last_total_output: row.get(7)?,
-                    last_total_cache_read: row.get(8)?,
-                    last_total_cache_write: row.get(9)?,
-                    last_event_ts_ms: row.get(10)?,
-                    last_msg_id: row.get(11)?,
-                    last_turn_start_ms: row.get(12)?,
-                    last_agent_done_ms: row.get(13)?,
+                    last_effort: row.get(4)?,
+                    last_cwd: row.get(5)?,
+                    last_session_id: row.get(6)?,
+                    last_total_input: row.get(7)?,
+                    last_total_output: row.get(8)?,
+                    last_total_cache_read: row.get(9)?,
+                    last_total_cache_write: row.get(10)?,
+                    last_event_ts_ms: row.get(11)?,
+                    last_msg_id: row.get(12)?,
+                    last_turn_start_ms: row.get(13)?,
+                    last_agent_done_ms: row.get(14)?,
                 };
                 Ok((path, cursor))
             })?;
@@ -157,7 +163,7 @@ impl NativeCacheDb {
         let mut records = Vec::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT request_id, session_id, app_type, model, input_tokens, output_tokens,
+                "SELECT request_id, session_id, app_type, model, reasoning_effort, input_tokens, output_tokens,
                         cache_read_tokens, cache_creation_tokens, total_tokens, total_cost_usd,
                         latency_ms, created_at
                  FROM today_records
@@ -169,14 +175,15 @@ impl NativeCacheDb {
                     session_id: row.get(1)?,
                     app_type: row.get(2)?,
                     model: row.get(3)?,
-                    input_tokens: row.get(4)?,
-                    output_tokens: row.get(5)?,
-                    cache_read_tokens: row.get(6)?,
-                    cache_creation_tokens: row.get(7)?,
-                    total_tokens: row.get(8)?,
-                    total_cost_usd: row.get(9)?,
-                    latency_ms: row.get(10)?,
-                    created_at: row.get(11)?,
+                    reasoning_effort: row.get(4)?,
+                    input_tokens: row.get(5)?,
+                    output_tokens: row.get(6)?,
+                    cache_read_tokens: row.get(7)?,
+                    cache_creation_tokens: row.get(8)?,
+                    total_tokens: row.get(9)?,
+                    total_cost_usd: row.get(10)?,
+                    latency_ms: row.get(11)?,
+                    created_at: row.get(12)?,
                 })
             })?;
             for rec in rows.flatten() {
@@ -292,14 +299,15 @@ impl NativeCacheDb {
         if !dirty_cursor_keys.is_empty() {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO file_cursors (
-                    path, last_modified_sec, last_byte_offset, last_model, last_cwd, last_session_id,
+                    path, last_modified_sec, last_byte_offset, last_model, last_effort, last_cwd, last_session_id,
                     last_total_input, last_total_output, last_total_cache_read, last_total_cache_write,
                     last_event_ts_ms, last_msg_id, last_turn_start_ms, last_agent_done_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(path) DO UPDATE SET
                     last_modified_sec = excluded.last_modified_sec,
                     last_byte_offset = excluded.last_byte_offset,
                     last_model = excluded.last_model,
+                    last_effort = excluded.last_effort,
                     last_cwd = excluded.last_cwd,
                     last_session_id = excluded.last_session_id,
                     last_total_input = excluded.last_total_input,
@@ -318,6 +326,7 @@ impl NativeCacheDb {
                         c.last_modified_sec as i64,
                         c.last_byte_offset as i64,
                         c.last_model,
+                        c.last_effort,
                         c.last_cwd,
                         c.last_session_id,
                         c.last_total_input,
@@ -408,10 +417,10 @@ impl NativeCacheDb {
         if !pending_today_records.is_empty() {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO today_records (
-                    request_id, session_id, app_type, model, input_tokens, output_tokens,
+                    request_id, session_id, app_type, model, reasoning_effort, input_tokens, output_tokens,
                     cache_read_tokens, cache_creation_tokens, total_tokens, total_cost_usd,
                     latency_ms, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for r in pending_today_records {
                 stmt.execute(params![
@@ -419,6 +428,7 @@ impl NativeCacheDb {
                     r.session_id,
                     r.app_type,
                     r.model,
+                    r.reasoning_effort,
                     r.input_tokens,
                     r.output_tokens,
                     r.cache_read_tokens,
@@ -463,10 +473,10 @@ impl NativeCacheDb {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO file_cursors (
-                    path, last_modified_sec, last_byte_offset, last_model, last_cwd, last_session_id,
+                    path, last_modified_sec, last_byte_offset, last_model, last_effort, last_cwd, last_session_id,
                     last_total_input, last_total_output, last_total_cache_read, last_total_cache_write,
                     last_event_ts_ms, last_msg_id, last_turn_start_ms, last_agent_done_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             for (path, c) in &state.cursors {
                 stmt.execute(params![
@@ -474,6 +484,7 @@ impl NativeCacheDb {
                     c.last_modified_sec as i64,
                     c.last_byte_offset as i64,
                     c.last_model,
+                    c.last_effort,
                     c.last_cwd,
                     c.last_session_id,
                     c.last_total_input,
@@ -535,10 +546,10 @@ impl NativeCacheDb {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO today_records (
-                    request_id, session_id, app_type, model, input_tokens, output_tokens,
+                    request_id, session_id, app_type, model, reasoning_effort, input_tokens, output_tokens,
                     cache_read_tokens, cache_creation_tokens, total_tokens, total_cost_usd,
                     latency_ms, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for r in &today_cache.records {
                 stmt.execute(params![
@@ -546,6 +557,7 @@ impl NativeCacheDb {
                     r.session_id,
                     r.app_type,
                     r.model,
+                    r.reasoning_effort,
                     r.input_tokens,
                     r.output_tokens,
                     r.cache_read_tokens,
@@ -634,6 +646,7 @@ mod tests {
             session_id: sid.to_string(),
             app_type: app.to_string(),
             model: model.to_string(),
+            reasoning_effort: crate::stats::StatsEngine::extract_effort_from_model(model),
             input_tokens: inp,
             output_tokens: out,
             cache_read_tokens: 100,
@@ -847,6 +860,67 @@ mod tests {
 
         let readonly_arch = NativeCacheDb::load_daily_archive_readonly(&dir.join("native_cache.db")).unwrap();
         assert_eq!(readonly_arch.entries[&dk].input_tokens, 300);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sqlite_cache_effort_roundtrip_and_schema_migration() {
+        let dir = std::env::temp_dir().join(format!("ai_token_hud_cachedb_effort_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("native_cache.db");
+
+        // 模拟旧版无 last_effort / reasoning_effort 列的 SQLite 库
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "
+                CREATE TABLE file_cursors (
+                    path TEXT PRIMARY KEY, last_modified_sec INTEGER NOT NULL, last_byte_offset INTEGER NOT NULL,
+                    last_model TEXT NOT NULL, last_cwd TEXT NOT NULL, last_session_id TEXT NOT NULL,
+                    last_total_input INTEGER NOT NULL, last_total_output INTEGER NOT NULL,
+                    last_total_cache_read INTEGER NOT NULL, last_total_cache_write INTEGER NOT NULL,
+                    last_event_ts_ms INTEGER NOT NULL, last_msg_id TEXT NOT NULL,
+                    last_turn_start_ms INTEGER NOT NULL, last_agent_done_ms INTEGER NOT NULL
+                );
+                CREATE TABLE today_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                    app_type TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL,
+                    output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL,
+                    cache_creation_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
+                    total_cost_usd REAL NOT NULL, latency_ms INTEGER NOT NULL, created_at INTEGER NOT NULL
+                );
+                ",
+            )
+            .unwrap();
+        }
+
+        let mut db = NativeCacheDb::open(&db_path).unwrap();
+        let mut state = NativeScanState {
+            rev: NATIVE_SCAN_REV,
+            cursors: HashMap::new(),
+        };
+        state.cursors.insert(
+            "D:/logs/codex.jsonl".to_string(),
+            FileCursor {
+                last_model: "gpt-6.2-sol".to_string(),
+                last_effort: "high".to_string(),
+                ..Default::default()
+            },
+        );
+        let mut rec = make_record("r_eff", "s_eff", "codex", "gpt-6.2-sol", 1_760_200_000, 100, 50);
+        rec.reasoning_effort = "high".to_string();
+        let today = NativeTodayCache {
+            today_start: 1_760_200_000,
+            records: vec![rec],
+        };
+        db.replace_all(&state, &NativeDailyArchive::default(), &today).unwrap();
+
+        let (loaded_state, _, loaded_today) = db.load_all().unwrap();
+        assert_eq!(loaded_state.cursors["D:/logs/codex.jsonl"].last_effort, "high");
+        assert_eq!(loaded_today.records[0].reasoning_effort, "high");
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
