@@ -113,6 +113,11 @@
   2. 在线模型定价同步：同样通过 `ureq` + `rustls`（Windows 为 WinHTTP）访问 `models.dev` / `openrouter.ai` 获取公开模型目录单价。
   3. 渠道测试与模型拉取：仅在用户手动点击「测速」或「获取模型」时，向用户配置的渠道地址发起单次 HTTP/HTTPS `GET` 请求。
 
+### 代码签名与构建透明性
+
+- 本仓库通过 GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml) 与 [`.github/workflows/release.yml`](.github/workflows/release.yml)）在干净的托管构建环境中自动编译发布 Windows 与 Linux 二进制包，并附带 `SHA256SUMS.txt` 校验文件与构建来源证明（Build Provenance）。
+- Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)。Windows 签名发行版的受信任发布者将显示为 **SignPath Foundation**，完整签名策略与隐私说明请参见 [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md)。
+
 ---
 
 ## 编译与运行

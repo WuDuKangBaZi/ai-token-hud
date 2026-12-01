@@ -14,6 +14,13 @@ fn main() {
     }
 
     let Some(rc_exe) = find_rc_exe() else {
+        if env::var("AI_TOKEN_HUD_REQUIRE_WIN_RES").as_deref() == Ok("1")
+            || env::var("CI").is_ok()
+        {
+            panic!(
+                "rc.exe not found; refusing to build Windows binary without PE icon/manifest/VERSIONINFO in CI mode"
+            );
+        }
         println!("cargo:warning=rc.exe not found; skipping Windows PE resource embedding");
         return;
     };

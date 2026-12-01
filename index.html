@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="glass">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0d1017">
+  <title>AI Token HUD — 桌面悬浮 AI Token 与费用实时监视器</title>
+  <meta name="description" content="AI Token HUD 是一款基于 Rust 的 38px 桌面置顶悬浮横条与多维统计工作台，支持 Modern Glass / Cyber OSD 双主题、9 大 AI CLI 本地渠道切换与 zero-polling 原生文件监听。">
+  <meta property="og:title" content="AI Token HUD — 桌面悬浮 AI Token 与费用实时监视器">
+  <meta property="og:description" content="实时监控 Claude Code、Codex、Antigravity、Copilot、Gemini 速率与花费，内置 9 工具直连渠道切换与 SQLite WAL 增量缓存。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://wudukangbazi.github.io/ai-token-hud/">
+  <meta property="og:image" content="https://wudukangbazi.github.io/ai-token-hud/assets/detail-panel.jpg">
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <link rel="stylesheet" href="./assets/site.css">
+  <script defer src="./assets/site.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="skip">跳到主要内容</a>
+
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#top">
+        <img src="./assets/favicon.svg" alt="" width="24" height="24">
+        <span>AI Token HUD</span>
+        <span class="brand-version" id="nav-version">v0.3.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="#features" data-i18n="nav_features">核心能力</a>
+        <a href="#switcher" data-i18n="nav_switcher">渠道切换</a>
+        <a href="#install" data-i18n="nav_install">下载安装</a>
+        <a href="#sources" data-i18n="nav_sources">数据源与快捷键</a>
+        <a href="#security" data-i18n="nav_security">隐私与签名</a>
+      </nav>
+
+      <div class="nav-controls">
+        <div class="segmented" role="group" aria-label="Visual theme">
+          <button type="button" class="seg-btn" data-theme-set="glass" aria-pressed="true">Glass</button>
+          <button type="button" class="seg-btn" data-theme-set="cyber" aria-pressed="false">Cyber</button>
+        </div>
+
+        <div class="segmented" role="group" aria-label="Language">
+          <button type="button" class="seg-btn" data-lang-set="zh" aria-pressed="true">中文</button>
+          <button type="button" class="seg-btn" data-lang-set="en" aria-pressed="false">EN</button>
+        </div>
+
+        <a class="nav-github" href="https://github.com/WuDuKangBaZi/ai-token-hud" target="_blank" rel="noopener noreferrer">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span data-i18n="eyebrow">Rust 原生桌面 HUD · 0% 空闲轮询 · MIT 开源</span>
+          </div>
+
+          <h1 data-i18n="hero_title">桌面悬浮的 AI Token 与费用实时监视器</h1>
+
+          <p class="hero-lead" data-i18n="hero_lead">
+            一条 38px 置顶悬浮横条，内置 Modern Glass 与 Cyber OSD 双视觉主题。实时监控 Claude Code、Codex、Antigravity、GitHub Copilot 与 Gemini 的输出速率、当天花费、缓存省钱与本地渠道配置。
+          </p>
+
+          <div class="hero-actions">
+            <a id="cta-win" class="btn btn-primary" href="https://github.com/WuDuKangBaZi/ai-token-hud/releases/latest" target="_blank" rel="noopener noreferrer">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 2.3 6.5 1.4v6.3H0V2.3zm7.3-1L16 0v7.7H7.3V1.3zM0 8.5h6.5v6.2L0 13.8V8.5zm7.3 0H16V16l-8.7-1.2V8.5z"/></svg>
+              <span data-i18n="cta_win">下载 Windows (x64)</span>
+            </a>
+            <a id="cta-lin" class="btn btn-secondary" href="https://github.com/WuDuKangBaZi/ai-token-hud/releases/latest" target="_blank" rel="noopener noreferrer">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="2"/><path d="M5 6l2.5 2L5 10M9 10h2.5"/></svg>
+              <span data-i18n="cta_lin">下载 Linux (x64)</span>
+            </a>
+            <a class="btn btn-ghost" href="https://github.com/WuDuKangBaZi/ai-token-hud" target="_blank" rel="noopener noreferrer" data-i18n="cta_gh">查看 GitHub</a>
+          </div>
+
+          <div class="hud-sim-wrap">
+            <div class="hud-sim-label-row">
+              <span data-i18n="sim_label">实时 HUD 横条交互预览（点击右侧可切换 Glass / Cyber 主题与币种）</span>
+              <div class="hud-sim-actions">
+                <button type="button" id="currency-toggle" class="mini-btn" aria-label="Toggle USD / CNY">USD</button>
+              </div>
+            </div>
+
+            <div class="hud-sim" aria-live="off">
+              <div class="hud-item">
+                <span class="pulse-dot" aria-hidden="true"></span>
+                <span class="hud-k" data-i18n="sim_rate_k">速率</span>
+                <span class="hud-v accent" id="sim-rate">118.4 T/s</span>
+                <svg class="hud-sparkline" viewBox="0 0 58 18" fill="none" aria-hidden="true">
+                  <path id="sim-spark-path" d="M2,14 L10,11 L18,12 L26,7 L34,9 L42,4 L50,6 L56,3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="color: var(--accent)"/>
+                </svg>
+              </div>
+
+              <span class="hud-sep" aria-hidden="true"></span>
+
+              <div class="hud-item">
+                <span class="hud-k" data-i18n="sim_today_k">当天</span>
+                <span class="hud-v gold" id="sim-today">$4.82</span>
+              </div>
+
+              <span class="hud-sep" aria-hidden="true"></span>
+
+              <div class="hud-item">
+                <span class="hud-k" data-i18n="sim_total_k">本月</span>
+                <span class="hud-v" id="sim-total">$142.60</span>
+              </div>
+
+              <span class="hud-sep" aria-hidden="true"></span>
+
+              <div class="hud-item">
+                <span class="hud-k" data-i18n="sim_cache_k">缓存命中</span>
+                <span class="hud-v success" id="sim-cache">94.2%</span>
+              </div>
+
+              <div class="hud-budget-track" aria-hidden="true">
+                <div class="hud-budget-fill" id="sim-budget"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="preview-stage">
+          <div class="shot-card">
+            <div class="shot-header">
+              <span class="shot-title">
+                <span class="shot-tag">38px HUD</span>
+                <span data-i18n="shot1_title">实机 HUD 悬浮横条</span>
+              </span>
+              <span class="zoom-hint" data-i18n="shot1_hint">点击放大</span>
+            </div>
+            <button
+              type="button"
+              class="shot-trigger"
+              data-lightbox-src="./assets/hud-bar.png"
+              data-lightbox-alt="AI Token HUD 38px floating telemetry bar"
+              data-lightbox-title-key="shot1_title"
+              data-lightbox-caption="38px compact floating HUD bar (sample telemetry data)"
+              data-lightbox-w="670"
+              data-lightbox-h="36"
+            >
+              <img src="./assets/hud-bar.png" alt="AI Token HUD 38px floating bar screenshot" width="670" height="36">
+            </button>
+          </div>
+
+          <div class="shot-card">
+            <div class="shot-header">
+              <span class="shot-title">
+                <span class="shot-tag">FLYOUT</span>
+                <span data-i18n="shot2_title">四合一可固定遥测面板</span>
+              </span>
+              <span class="zoom-hint" data-i18n="shot2_hint">点击放大 · 支持拖拽高度</span>
+            </div>
+            <button
+              type="button"
+              class="shot-trigger"
+              data-lightbox-src="./assets/detail-panel.jpg"
+              data-lightbox-alt="AI Token HUD 4-in-1 telemetry detail panel"
+              data-lightbox-title-key="shot2_title"
+              data-lightbox-caption="Multi-period matrix, today distribution, live request stream & provider switcher (sample telemetry data)"
+              data-lightbox-w="670"
+              data-lightbox-h="340"
+            >
+              <img src="./assets/detail-panel.jpg" alt="AI Token HUD 4-in-1 telemetry detail panel screenshot" width="670" height="340" fetchpriority="high">
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="container metrics-strip" aria-label="Key telemetry highlights">
+        <div class="metric-card">
+          <div class="metric-val"><span>38</span> px</div>
+          <div class="metric-label" data-i18n="m1_label">超紧凑置顶悬浮横条，避让任务栏与磁吸停靠</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val"><span>0</span>% CPU</div>
+          <div class="metric-label" data-i18n="m2_label">基于 inotify / ReadDirectoryChangesW，空闲 0% CPU</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val"><span>15–30</span> MB</div>
+          <div class="metric-label" data-i18n="m3_label">内存自动修剪 + SQLite WAL 增量点写防放大</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val"><span>9</span> CLIs</div>
+          <div class="metric-label" data-i18n="m4_label">直连配置文件的本地渠道切换器，零代理网关</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="feat_kicker">CORE CAPABILITIES</span>
+          <h2 data-i18n="feat_title">为重度 AI 编程工作流打造的双视图工作台</h2>
+          <p data-i18n="feat_sub">从桌面常驻 38px 极简遥测到 7 页签深度账单透视，兼顾零打扰与高精度统计。</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+            </div>
+            <h3 data-i18n="f1_t">双视觉主题与原生桌面特效</h3>
+            <p data-i18n="f1_d">随时在 Modern Glass（暗色玻璃）与 Cyber OSD（赛博准星遥测）间切换，支持 Windows 11 DWM 亚克力、Linux X11/Wayland 透明与全局点击穿透。</p>
+            <div class="pill-row">
+              <span class="pill">Modern Glass</span>
+              <span class="pill">Cyber OSD</span>
+              <span class="pill">Click-Through</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+            </div>
+            <h3 data-i18n="f2_t">四合一可固定遥测面板</h3>
+            <p data-i18n="f2_d">一键展开多周期模型矩阵、今日输入/输出/缓存堆叠分布、按时间序的实时请求流（含推理思考强度追踪）与快速渠道胶囊。</p>
+            <div class="pill-row">
+              <span class="pill">Multi-Period</span>
+              <span class="pill">Reasoning Effort</span>
+              <span class="pill">200–720px</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg>
+            </div>
+            <h3 data-i18n="f3_t">SQLite WAL 增量缓存与极低 I/O</h3>
+            <p data-i18n="f3_d">底层采用嵌入式 SQLite WAL 持久化文件游标与每日汇总，结合脏键追踪与 10 秒合并落盘，跨零点与重启零丢失。</p>
+            <div class="pill-row">
+              <span class="pill">SQLite WAL</span>
+              <span class="pill">O(1) Point Write</span>
+              <span class="pill">inotify / Win32</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M3 10h18M8 2v4M16 2v4"/></svg>
+            </div>
+            <h3 data-i18n="f4_t">7 页签统计与账单工作台</h3>
+            <p data-i18n="f4_d">包含月历热力图、消耗全景下钻透视、项目与会话排行、模型单价与汇率同步、外观停靠与预算阈值设置，并支持 CSV/TSV 账单导出。</p>
+            <div class="pill-row">
+              <span class="pill">Heatmap</span>
+              <span class="pill">Project Ranking</span>
+              <span class="pill">CSV / TSV</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M14.5 9a2.5 2.5 0 0 0-5 0c0 2 5 1.5 5 4a2.5 2.5 0 0 1-5 0M12 5.5v13"/></svg>
+            </div>
+            <h3 data-i18n="f5_t">2026 模型定价库与预算预警</h3>
+            <p data-i18n="f5_d">内置主流模型官方单价并支持一键同步 models.dev / OpenRouter 在线目录，修改单价后纯内存回溯重算历史；支持每日/月度预算进度条与双币种显示。</p>
+            <div class="pill-row">
+              <span class="pill">models.dev</span>
+              <span class="pill">OpenRouter</span>
+              <span class="pill">USD / CNY</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            </div>
+            <h3 data-i18n="f6_t">GitHub Releases 无缝自动更新</h3>
+            <p data-i18n="f6_d">支持后台定时检查与手动检查，下载后校验可执行文件头魔数（PE MZ / ELF），在回滚保护下自动替换并释放互斥锁无缝重启。</p>
+            <div class="pill-row">
+              <span class="pill">MZ / ELF Check</span>
+              <span class="pill">.old Rollback</span>
+              <span class="pill">6h Cooldown</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="switcher">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="sw_kicker">LOCAL PROVIDER SWITCHER</span>
+          <h2 data-i18n="sw_title">9 大主流 AI 工具直连渠道切换，无本地代理</h2>
+          <p data-i18n="sw_sub">双信号零子进程扫描本机已安装工具，采用字段级无损合并（toml_edit 保留注释与 OAuth Token）及原子写入，并在首次修改前自动备份至 ~/.ai-token-hud/switcher_backups/。</p>
+        </div>
+
+        <div class="tools-grid">
+          <div class="tool-card">
+            <div class="tool-card-top">
+              <span class="tool-name">Claude Code</span>
+              <span class="tool-badge" data-i18n="sw_installed">直连配置</span>
+            </div>
+            <span class="tool-path">~/.claude/settings.json</span>
+          </div>
+          <div class="tool-card">
+            <div class="tool-card-top">
+              <span class="tool-name">OpenAI Codex CLI / Desktop</span>
+              <span class="tool-badge" data-i18n="sw_installed">直连配置</span>
+            </div>
+            <span class="tool-path">~/.codex/config.toml + auth.json</span>
+          </div>
+          <div class="tool-card">
+            <div class="tool-card-top">
+              <span class="tool-name">Gemini CLI</span>
+              <span class="tool-badge" data-i18n="sw_installed">直连配置</span>
+            </div>
+            <span class="tool-path">~/.gemini/.env + settings.json</span>
+          </div>
+          <div class="tool-card">
+            <div class="tool-card-top">
+              <span class="tool-name">OpenCode CLI / Desktop</span>
+              <span class="tool-badge" data-i18n="sw_installed">直连配置</span>
+            </div>
+            <span class="tool-path">opencode.json / jsonc + auth.json</span>
+          </div>
+          <div class="tool-card">
+            <div class="tool-card-top">
+              <span class="tool-name">Qwen Code（通义千问）</span>
+              <span class="tool-badge" data-i18n="sw_installed">直连配置</span>
+            </div>
+            <span class="tool-path">~/.qwen/settings.json</span>
+          </div>
+          <div class="tool-card">
+            <div class="tool-card-top">
+              <span class="tool-name">Kimi Code（月之暗面）</span>
+              <span class="tool-badge" data-i18n="sw_installed">直连配置</span>
+            </div>
+            <span class="tool-path">~/.kimi-code/config.toml</span>
+          </div>
+          <div class="tool-card">
+            <div class="tool-card-top">
+              <span class="tool-name">iFlow CLI（阿里心流）</span>
+              <span class="tool-badge" data-i18n="sw_installed">直连配置</span>
+            </div>
+            <span class="tool-path">~/.iflow/settings.json</span>
+          </div>
+          <div class="tool-card">
+            <div class="tool-card-top">
+              <span class="tool-name">CodeBuddy / WorkBuddy</span>
+              <span class="tool-badge" data-i18n="sw_installed">直连配置</span>
+            </div>
+            <span class="tool-path">~/.codebuddy/settings.json + models.json</span>
+          </div>
+          <div class="tool-card">
+            <div class="tool-card-top">
+              <span class="tool-name">OpenClaw</span>
+              <span class="tool-badge" data-i18n="sw_installed">直连配置</span>
+            </div>
+            <span class="tool-path">~/.openclaw/openclaw.json</span>
+          </div>
+        </div>
+
+        <div class="switcher-banner">
+          <p data-i18n="sw_banner">内置 DeepSeek / 智谱 GLM / Kimi / MiniMax / 阿里百炼 / 硅基流动快捷模板，支持只读导入 CC Switch 与 Codex++ 已有渠道，并支持工作台、Flyout 与系统托盘三级入口一键切换与延迟测速。</p>
+          <div class="pill-row">
+            <span class="pill">DeepSeek</span>
+            <span class="pill">GLM</span>
+            <span class="pill">Kimi</span>
+            <span class="pill">MiniMax</span>
+            <span class="pill">Bailian</span>
+            <span class="pill">SiliconFlow</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="install">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="inst_kicker">GETTING STARTED</span>
+          <h2 data-i18n="inst_title">绿色免安装 · 开箱即用或源码编译</h2>
+          <p data-i18n="inst_sub">同时支持 Windows 10/11 (x64) 与 Linux Desktop (Ubuntu 22.04/24.04+ · X11 / XWayland / Wayland)。</p>
+        </div>
+
+        <div class="tabs-shell">
+          <div class="tablist" role="tablist" aria-label="Target platform">
+            <button type="button" class="tab-btn" role="tab" id="tab-win" aria-controls="panel-win" aria-selected="true" tabindex="0" data-i18n="tab_win">Windows (x64)</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-lin" aria-controls="panel-lin" aria-selected="false" tabindex="-1" data-i18n="tab_lin">Linux Desktop (x64)</button>
+          </div>
+
+          <div id="panel-win" role="tabpanel" aria-labelledby="tab-win">
+            <div class="install-cols">
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span data-i18n="win_code_title">从发布包启动或使用 Rust 工具链源码构建</span>
+                  <button type="button" class="copy-btn" data-copy-target="code-win" data-i18n="copy_btn">复制命令</button>
+                </div>
+                <pre><code id="code-win">git clone https://github.com/WuDuKangBaZi/ai-token-hud.git
+cd ai-token-hud
+cargo test --locked
+cargo build --release --locked
+.\target\release\ai-token-hud.exe --settings 0</code></pre>
+              </div>
+
+              <div class="info-box">
+                <h3 data-i18n="win_notes_title">Windows 运行说明</h3>
+                <ul class="info-list">
+                  <li data-i18n="win_n1">无需安装器：解压 ai-token-hud-v*-windows-x64.zip 即可运行 ai-token-hud.exe。</li>
+                  <li data-i18n="win_n2">源码构建需 Rust 1.85+ (MSVC) 与 Windows SDK rc.exe（build.rs 自动嵌入图标、UAC Manifest 与 PE VERSIONINFO）。</li>
+                  <li data-i18n="win_n3">可在工作台开启开机自启动（写入 HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AiTokenHud）。</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+
+          <div id="panel-lin" role="tabpanel" aria-labelledby="tab-lin" hidden>
+            <div class="install-cols">
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span data-i18n="lin_code_title">一键解压安装或源码编译（支持 Ubuntu 22.04+ / Debian）</span>
+                  <button type="button" class="copy-btn" data-copy-target="code-lin" data-i18n="copy_btn">复制命令</button>
+                </div>
+                <pre><code id="code-lin">sudo apt update &amp;&amp; sudo apt install -y build-essential pkg-config
+git clone https://github.com/WuDuKangBaZi/ai-token-hud.git
+cd ai-token-hud
+cargo test --locked
+cargo build --release --locked
+bash scripts/install-linux.sh</code></pre>
+              </div>
+
+              <div class="info-box">
+                <h3 data-i18n="lin_notes_title">Linux 桌面与 Wayland 说明</h3>
+                <ul class="info-list">
+                  <li data-i18n="lin_n1">仅需基础 C 工具链（build-essential、pkg-config）及窗口库；系统托盘采用纯 Rust KSNI D-Bus，无需 GTK3/OpenSSL 开发头。</li>
+                  <li data-i18n="lin_n2">GNOME/Ubuntu 下检测到 DISPLAY 时默认走 X11/XWayland + EWMH 确保稳定置顶（设 AI_TOKEN_HUD_WAYLAND=1 可强制纯 Wayland）。</li>
+                  <li data-i18n="lin_n3">Wayland 下可在系统快捷键绑定 --toggle / --click-through / --flyout / --settings 0 实现零延迟 IPC 控制。</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="sources">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="src_kicker">TELEMETRY &amp; CONTROLS</span>
+          <h2 data-i18n="src_title">支持的数据源与全局快捷键</h2>
+          <p data-i18n="src_sub">所有会话日志与第三方 SQLite 数据库均以只读方式增量解析，绝不被动改动历史记录。</p>
+        </div>
+
+        <div class="tables-stack">
+          <div class="table-card">
+            <h3 id="sources-caption" data-i18n="tbl_src_title">本地会话日志与数据库数据源</h3>
+            <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="sources-caption">
+              <table class="data-table" id="sources-table">
+                <caption data-i18n="tbl_src_cap">ai-token-hud 支持读取的本地数据源路径与解析方式</caption>
+                <thead>
+                  <tr>
+                    <th scope="col" data-i18n="tbl_src_c1">数据源</th>
+                    <th scope="col" data-i18n="tbl_src_c2">读取路径</th>
+                    <th scope="col" data-i18n="tbl_src_c3">解析与归因方式</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">CC Switch</th>
+                    <td><code>~/.cc-switch/cc-switch.db</code></td>
+                    <td data-i18n="src_cc_desc">只读 URI 打开，联合查询 proxy_request_logs 与 usage_daily_rollups</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Claude Code</th>
+                    <td><code>~/.claude/projects/&lt;dir&gt;/*.jsonl</code></td>
+                    <td data-i18n="src_cl_desc">增量游标 + 按 message.id 去重 + 工作区路径保留连字符归因</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Antigravity</th>
+                    <td><code>~/.gemini/antigravity/brain/</code></td>
+                    <td data-i18n="src_ag_desc">增量扫描 PLANNER_RESPONSE，结合摘要库与父子链继承关联项目与会话标题</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">OpenAI Codex</th>
+                    <td><code>~/.codex/sessions/YYYY/MM/DD/*.jsonl(.zst)</code></td>
+                    <td data-i18n="src_cx_desc">增量读取与 .zst 解压索引、UUID 提取与 last_session_id 游标续传</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Copilot CLI</th>
+                    <td><code>~/.copilot/session-state/&lt;uuid&gt;/events.jsonl</code></td>
+                    <td data-i18n="src_cp_desc">增量解析 session.usage_record 与 workspace.yaml，提取仓库与标题</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="table-card">
+            <h3 id="hotkeys-caption" data-i18n="tbl_hk_title">全局快捷键与常用交互</h3>
+            <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="hotkeys-caption">
+              <table class="data-table" id="hotkeys-table">
+                <caption data-i18n="tbl_hk_cap">ai-token-hud 默认全局快捷键与窗口交互操作列表</caption>
+                <thead>
+                  <tr>
+                    <th scope="col" data-i18n="tbl_hk_c1">操作 / 快捷键</th>
+                    <th scope="col" data-i18n="tbl_hk_c2">适用范围</th>
+                    <th scope="col" data-i18n="tbl_hk_c3">效果说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><code>Ctrl+Alt+H</code></th>
+                    <td data-i18n="hk_all">Windows / Linux X11</td>
+                    <td data-i18n="hk_h_desc">全局显示或隐藏 38px HUD 悬浮横条（Wayland 可用 --toggle）</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Ctrl+Alt+T</code></th>
+                    <td data-i18n="hk_all">Windows / Linux X11</td>
+                    <td data-i18n="hk_t_desc">开启或关闭鼠标点击穿透模式（Wayland 可用 --click-through）</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>Ctrl+Alt+F</code></th>
+                    <td data-i18n="hk_all">Windows / Linux X11</td>
+                    <td data-i18n="hk_f_desc">展开或固定四合一遥测面板（Wayland 可用 --flyout）</td>
+                  </tr>
+                  <tr>
+                    <th scope="row" data-i18n="hk_drag_k">左键拖拽横条 / 外缘把手</th>
+                    <td data-i18n="hk_ui">悬浮横条 / 面板</td>
+                    <td data-i18n="hk_drag_desc">自由移动停靠位置与磁吸，并支持拖拽实时调节面板高度（200–720 px）</td>
+                  </tr>
+                  <tr>
+                    <th scope="row" data-i18n="hk_dbl_k">双击横条 / 右键托盘</th>
+                    <td data-i18n="hk_tray">系统托盘</td>
+                    <td data-i18n="hk_dbl_desc">打开 7 页签工作台，或在系统托盘子菜单快速切换本地渠道与主题</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="security">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="sec_kicker">PRIVACY &amp; SIGNPATH</span>
+          <h2 data-i18n="sec_title">隐私承诺、构建透明性与 SignPath 代码签名</h2>
+          <p data-i18n="sec_sub">开源透明可审计：所有 Release 二进制均由 GitHub Actions 公开环境直接从本仓库源码构建。</p>
+        </div>
+
+        <div class="trust-grid">
+          <div class="trust-card">
+            <h3>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="color: var(--success)"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span data-i18n="sec_p_title">零遥测隐私保障</span>
+            </h3>
+            <ul>
+              <li data-i18n="sec_p1">零统计埋点、零广告标识、零后台崩溃上报；所有数据与配置仅保存在本机 ~/.ai-token-hud/。</li>
+              <li data-i18n="sec_p2">Linux 下自动限制含凭证配置文件为 0600 权限；修改第三方 CLI 配置前自动备份原始文件。</li>
+              <li data-i18n="sec_p3">仅有的可选 HTTPS 联网请求（全部可关闭或按需触发）：open.er-api.com 汇率、models.dev/openrouter.ai 公开单价、api.github.com 版本检查及用户自行配置的测速接口。</li>
+            </ul>
+          </div>
+
+          <div class="trust-card">
+            <h3>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="color: var(--accent)"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>
+              <span data-i18n="sec_s_title">GitHub Actions 构建与 SignPath 签名</span>
+            </h3>
+            <ul>
+              <li data-i18n="sec_s1">每次发版通过 GitHub Actions 托管构建器编译 Windows 与 Linux 产物，并生成 SHA256SUMS.txt 与 Build Provenance 来源证明。</li>
+              <li data-i18n="sec_s2">Free code signing provided by SignPath.io, certificate by SignPath Foundation。签署后的 Windows 发行版受信任发布者将显示为 SignPath Foundation。</li>
+              <li data-i18n="sec_s3">完整的签名范围、角色治理与隐私合规声明请参阅仓库根目录 CODE_SIGNING_POLICY.md。</li>
+            </ul>
+            <div class="trust-links">
+              <a class="btn btn-secondary" href="https://github.com/WuDuKangBaZi/ai-token-hud/blob/master/CODE_SIGNING_POLICY.md" target="_blank" rel="noopener noreferrer" data-i18n="sec_btn_policy">阅读签名策略 (CODE_SIGNING_POLICY.md)</a>
+              <a class="btn btn-ghost" href="https://github.com/WuDuKangBaZi/ai-token-hud/releases" target="_blank" rel="noopener noreferrer" data-i18n="sec_btn_releases">查看全部 Releases 与校验和</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span data-i18n="footer_note">MIT 协议开源项目 · Free code signing provided by SignPath.io, certificate by SignPath Foundation.</span>
+      <div class="footer-links">
+        <a href="https://github.com/WuDuKangBaZi/ai-token-hud" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/WuDuKangBaZi/ai-token-hud/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer_releases">Releases 下载</a>
+        <a href="https://github.com/WuDuKangBaZi/ai-token-hud/blob/master/CODE_SIGNING_POLICY.md" target="_blank" rel="noopener noreferrer" data-i18n="footer_policy">签名与隐私策略</a>
+        <a href="https://github.com/WuDuKangBaZi/ai-token-hud/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer_issues">问题反馈</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="lightbox" closedby="any" aria-labelledby="lightbox-title">
+    <div class="dialog-head">
+      <h2 id="lightbox-title">Preview</h2>
+      <button type="button" id="lightbox-close" class="dialog-close" data-i18n="close_btn">关闭 (Esc)</button>
+    </div>
+    <div class="dialog-body">
+      <img id="lightbox-img" src="./assets/detail-panel.jpg" alt="Preview" width="670" height="340">
+      <p id="lightbox-caption" class="dialog-caption"></p>
+    </div>
+  </dialog>
+</body>
+</html>

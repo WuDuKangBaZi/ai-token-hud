@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - linux
+  pull_request:
+    branches:
+      - master
+      - linux
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows (x86_64 MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        env:
+          AI_TOKEN_HUD_REQUIRE_WIN_RES: "1"
+        run: cargo build --release --locked
+
+      - name: Verify embedded Windows PE VersionInfo
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target\release\ai-token-hud.exe"
+          $vi = $exe.VersionInfo
+          Write-Host "ProductName: $($vi.ProductName)"
+          Write-Host "FileVersion: $($vi.FileVersion)"
+          Write-Host "CompanyName: $($vi.CompanyName)"
+          if ($vi.ProductName -ne "AI Token HUD") {
+            throw "Unexpected ProductName: '$($vi.ProductName)'"
+          }
+          if ([string]::IsNullOrWhiteSpace($vi.FileVersion)) {
+            throw "FileVersion is empty; PE resource embedding may have failed"
+          }
+
+  linux:
+    name: Linux (Ubuntu 22.04 x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libx11-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
