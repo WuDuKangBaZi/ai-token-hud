@@ -278,6 +278,24 @@ impl TokenHudApp {
             self.switcher_probe_results.insert(pid, res);
         }
 
+        let mut relay_hosts_dirty = false;
+        while let Ok((cache_key, res)) = self.balance_rx.try_recv() {
+            self.switcher_balance_loading.remove(&cache_key);
+            if let crate::switcher::BalanceOutcome::Available {
+                detected_relay: Some((ref host, kind)),
+                ..
+            } = res
+                && self.provider_store.relay_hosts.get(host).copied() != Some(kind)
+            {
+                self.provider_store.relay_hosts.insert(host.clone(), kind);
+                relay_hosts_dirty = true;
+            }
+            self.switcher_balance_cache.insert(cache_key, res);
+        }
+        if relay_hosts_dirty && !cfg!(test) {
+            let _ = self.provider_store.save();
+        }
+
         while let Ok((target, res)) = self.models_fetch_rx.try_recv() {
             match target {
                 crate::app::ModelsFetchTarget::Profile => {

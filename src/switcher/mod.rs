@@ -1,3 +1,4 @@
+pub mod balance;
 pub mod claude;
 pub mod codebuddy;
 pub mod codex;
@@ -12,6 +13,7 @@ pub mod opencode;
 pub mod presets;
 pub mod qwen;
 
+pub use balance::{BalanceOutcome, BalanceQueryMode, RelaySiteKind};
 pub use hub::{ApiKeyEndpoint, ApiProtocol, ToolDeploymentOverride};
 
 use std::collections::HashMap;
@@ -142,6 +144,8 @@ pub struct ProviderProfile {
     pub source_id: Option<String>,
     #[serde(default)]
     pub endpoint_id: Option<String>,
+    #[serde(default)]
+    pub balance_mode: BalanceQueryMode,
 
     // Claude Code 专属可选模型覆盖
     #[serde(default)]
@@ -190,6 +194,7 @@ impl ProviderProfile {
             source: default_source(),
             source_id: None,
             endpoint_id: None,
+            balance_mode: BalanceQueryMode::Auto,
             claude_opus_model: String::new(),
             claude_sonnet_model: String::new(),
             claude_haiku_model: String::new(),
@@ -215,6 +220,8 @@ pub struct ProviderStore {
     pub active_ids: HashMap<String, String>,
     #[serde(default)]
     pub endpoints: Vec<ApiKeyEndpoint>,
+    #[serde(default)]
+    pub relay_hosts: HashMap<String, RelaySiteKind>,
 }
 
 impl ProviderStore {

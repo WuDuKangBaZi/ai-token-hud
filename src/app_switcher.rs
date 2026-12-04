@@ -25,6 +25,7 @@ pub struct EndpointEditorState {
     pub default_model: String,
     pub models: Vec<String>,
     pub notes: String,
+    pub balance_mode: crate::switcher::BalanceQueryMode,
     pub target_tools: Vec<SwitchTool>,
     pub tool_overrides: HashMap<String, ToolDeploymentOverride>,
     pub show_overrides: bool,
@@ -49,6 +50,7 @@ impl Default for EndpointEditorState {
             default_model: String::new(),
             models: Vec::new(),
             notes: String::new(),
+            balance_mode: crate::switcher::BalanceQueryMode::Auto,
             target_tools: Vec::new(),
             tool_overrides: HashMap::new(),
             show_overrides: false,
@@ -72,6 +74,7 @@ pub struct SwitcherEditorState {
     pub reveal_key: bool,
     pub model: String,
     pub is_official: bool,
+    pub balance_mode: crate::switcher::BalanceQueryMode,
     pub notes: String,
     pub claude_opus: String,
     pub claude_sonnet: String,
@@ -104,6 +107,7 @@ impl Default for SwitcherEditorState {
             reveal_key: false,
             model: String::new(),
             is_official: false,
+            balance_mode: crate::switcher::BalanceQueryMode::Auto,
             notes: String::new(),
             claude_opus: String::new(),
             claude_sonnet: String::new(),
@@ -395,6 +399,87 @@ impl TokenHudApp {
         });
     }
 
+    pub fn trigger_balance_query(
+        &mut self,
+        base_url: String,
+        api_key: String,
+        is_official: bool,
+        mode: crate::switcher::BalanceQueryMode,
+        ctx: &egui::Context,
+    ) {
+        if !crate::switcher::balance::can_query_balance(&base_url, &api_key, is_official, mode) {
+            return;
+        }
+        let cache_key = crate::switcher::balance::balance_cache_key(&base_url, &api_key, mode);
+        if self.switcher_balance_loading.contains(&cache_key) {
+            return;
+        }
+        let host = crate::switcher::balance::extract_host_key(&base_url);
+        let known_relay = self.provider_store.relay_hosts.get(&host).copied();
+        self.switcher_balance_loading.insert(cache_key.clone());
+        let tx = self.balance_tx.clone();
+        let ctx_rep = ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::switcher::balance::fetch_balance(
+                &base_url,
+                &api_key,
+                is_official,
+                mode,
+                known_relay,
+            );
+            let _ = tx.send((cache_key, res));
+            ctx_rep.request_repaint();
+        });
+    }
+
+    pub fn trigger_batch_balance_refresh(
+        &mut self,
+        targets: Vec<(String, String, bool, crate::switcher::BalanceQueryMode)>,
+        ctx: &egui::Context,
+    ) {
+        use std::collections::HashMap;
+        let mut by_host: HashMap<
+            String,
+            Vec<(String, String, String, bool, crate::switcher::BalanceQueryMode, Option<crate::switcher::RelaySiteKind>)>,
+        > = HashMap::new();
+        let mut seen_keys = std::collections::HashSet::new();
+
+        for (base_url, api_key, is_official, mode) in targets {
+            if !crate::switcher::balance::can_query_balance(&base_url, &api_key, is_official, mode) {
+                continue;
+            }
+            let cache_key = crate::switcher::balance::balance_cache_key(&base_url, &api_key, mode);
+            if !seen_keys.insert(cache_key.clone()) || self.switcher_balance_loading.contains(&cache_key) {
+                continue;
+            }
+            let host = crate::switcher::balance::extract_host_key(&base_url);
+            let known_relay = self.provider_store.relay_hosts.get(&host).copied();
+            self.switcher_balance_loading.insert(cache_key.clone());
+            by_host
+                .entry(host)
+                .or_default()
+                .push((cache_key, base_url, api_key, is_official, mode, known_relay));
+        }
+
+        for (_, jobs) in by_host {
+            let tx = self.balance_tx.clone();
+            let ctx_rep = ctx.clone();
+            std::thread::spawn(move || {
+                for (cache_key, base_url, api_key, is_official, mode, known_relay) in jobs {
+                    let res = crate::switcher::balance::fetch_balance(
+                        &base_url,
+                        &api_key,
+                        is_official,
+                        mode,
+                        known_relay,
+                    );
+                    let _ = tx.send((cache_key, res));
+                }
+                ctx_rep.request_repaint();
+            });
+        }
+    }
+
     pub fn open_switcher_editor_new(&mut self, tool: SwitchTool) {
         self.switcher_selected_tool = tool;
         self.switcher_editor = SwitcherEditorState {
@@ -414,6 +499,7 @@ impl TokenHudApp {
             reveal_key: false,
             model: profile.model.clone(),
             is_official: profile.is_official,
+            balance_mode: profile.balance_mode,
             notes: profile.notes.clone(),
             claude_opus: profile.claude_opus_model.clone(),
             claude_sonnet: profile.claude_sonnet_model.clone(),
@@ -507,6 +593,7 @@ impl TokenHudApp {
         profile.api_key = self.switcher_editor.api_key.trim().to_string();
         profile.model = self.switcher_editor.model.trim().to_string();
         profile.is_official = self.switcher_editor.is_official;
+        profile.balance_mode = self.switcher_editor.balance_mode;
         profile.notes = self.switcher_editor.notes.trim().to_string();
         profile.claude_opus_model = self.switcher_editor.claude_opus.trim().to_string();
         profile.claude_sonnet_model = self.switcher_editor.claude_sonnet.trim().to_string();
@@ -620,6 +707,7 @@ impl TokenHudApp {
             default_model: endpoint.default_model.clone(),
             models: endpoint.models.clone(),
             notes: endpoint.notes.clone(),
+            balance_mode: endpoint.balance_mode,
             target_tools: endpoint.target_tools.clone(),
             tool_overrides: endpoint.tool_overrides.clone(),
             show_overrides: focus_tool.is_some() || has_overrides,
@@ -695,6 +783,7 @@ impl TokenHudApp {
         ep.default_model = self.endpoint_editor.default_model.trim().to_string();
         ep.models = ApiKeyEndpoint::normalize_models(&self.endpoint_editor.models);
         ep.notes = self.endpoint_editor.notes.trim().to_string();
+        ep.balance_mode = self.endpoint_editor.balance_mode;
         ep.target_tools = ApiKeyEndpoint::normalize_target_tools(&self.endpoint_editor.target_tools);
         ep.tool_overrides = self.endpoint_editor.tool_overrides.clone();
 

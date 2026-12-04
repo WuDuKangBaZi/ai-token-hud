@@ -161,6 +161,10 @@ pub struct TokenHudApp {
     pub switcher_probing_ids: HashSet<String>,
     pub probe_tx: std::sync::mpsc::Sender<(String, Result<(u16, u64), String>)>,
     pub probe_rx: std::sync::mpsc::Receiver<(String, Result<(u16, u64), String>)>,
+    pub switcher_balance_cache: HashMap<String, crate::switcher::BalanceOutcome>,
+    pub switcher_balance_loading: HashSet<String>,
+    pub balance_tx: std::sync::mpsc::Sender<(String, crate::switcher::BalanceOutcome)>,
+    pub balance_rx: std::sync::mpsc::Receiver<(String, crate::switcher::BalanceOutcome)>,
     pub models_fetch_tx:
         std::sync::mpsc::Sender<(ModelsFetchTarget, Result<Vec<String>, String>)>,
     pub models_fetch_rx:
@@ -274,6 +278,7 @@ impl TokenHudApp {
         let (pricing_tx, pricing_rx) = std::sync::mpsc::channel();
         let (rescan_tx, rescan_rx) = std::sync::mpsc::channel();
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        let (balance_tx, balance_rx) = std::sync::mpsc::channel();
         let (models_fetch_tx, models_fetch_rx) = std::sync::mpsc::channel();
         let (update_tx, update_rx) = std::sync::mpsc::channel();
         let mut calendar_state = crate::range_stats::CalendarViewerState::new();
@@ -400,6 +405,10 @@ impl TokenHudApp {
             switcher_probing_ids: HashSet::new(),
             probe_tx,
             probe_rx,
+            switcher_balance_cache: HashMap::new(),
+            switcher_balance_loading: HashSet::new(),
+            balance_tx,
+            balance_rx,
             models_fetch_tx,
             models_fetch_rx,
             switcher_editor: SwitcherEditorState::default(),

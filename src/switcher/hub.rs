@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
-use super::{sanitize_toml_key, ProviderProfile, ProviderStore, SwitchTool};
+use super::{sanitize_toml_key, BalanceQueryMode, ProviderProfile, ProviderStore, SwitchTool};
 
 static ENDPOINT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -204,6 +204,8 @@ pub struct ApiKeyEndpoint {
     pub target_tools: Vec<SwitchTool>,
     #[serde(default)]
     pub tool_overrides: HashMap<String, ToolDeploymentOverride>,
+    #[serde(default)]
+    pub balance_mode: BalanceQueryMode,
 }
 
 impl ApiKeyEndpoint {
@@ -228,6 +230,7 @@ impl ApiKeyEndpoint {
             notes: String::new(),
             target_tools: Vec::new(),
             tool_overrides: HashMap::new(),
+            balance_mode: BalanceQueryMode::Auto,
         }
     }
 
@@ -310,6 +313,7 @@ impl ApiKeyEndpoint {
         profile.source = "shared".to_string();
         profile.source_id = None;
         profile.endpoint_id = Some(self.id.clone());
+        profile.balance_mode = self.balance_mode;
         profile.extra_models = extra_models;
 
         profile.claude_opus_model = ov.claude_opus_model;
@@ -624,6 +628,7 @@ impl ProviderStore {
         ep.default_model = profile.model.trim().to_string();
         ep.models = collect_profile_models(&profile);
         ep.notes = profile.notes.trim().to_string();
+        ep.balance_mode = profile.balance_mode;
         ep.target_tools = vec![profile.tool];
 
         let ov = extract_override_from_profile(&profile, &ep.default_model, protocol, &name);

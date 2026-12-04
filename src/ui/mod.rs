@@ -6,6 +6,7 @@ pub mod analytics;
 pub mod pricing_page;
 pub mod switcher_hub;
 pub mod switcher_page;
+pub mod balance_badge;
 pub mod studio;
 
 use eframe::egui;

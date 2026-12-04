@@ -152,6 +152,40 @@ pub fn render_switcher_page(
                 {
                     app.sync_own_configs_to_endpoints();
                 }
+
+                let batch_targets: Vec<(String, String, bool, crate::switcher::BalanceQueryMode)> = app
+                    .provider_store
+                    .endpoints
+                    .iter()
+                    .filter(|ep| {
+                        crate::switcher::balance::can_query_balance(
+                            &ep.base_url,
+                            &ep.api_key,
+                            false,
+                            ep.balance_mode,
+                        )
+                    })
+                    .map(|ep| (ep.base_url.clone(), ep.api_key.clone(), false, ep.balance_mode))
+                    .collect();
+                if !batch_targets.is_empty()
+                    && icons::action_button(
+                        ui,
+                        Icon::Refresh,
+                        lang.tr("批量查余额", "Check Balances"),
+                        t.accent,
+                        t.input_bg,
+                        t.row_hover,
+                        t.border_subtle,
+                        t.control_rounding,
+                    )
+                    .on_hover_text(lang.tr(
+                        "按域名去重并串行查询所有已开启余额查询的共享接口",
+                        "Serially query balances per host across enabled shared endpoints",
+                    ))
+                    .clicked()
+                {
+                    app.trigger_batch_balance_refresh(batch_targets, root_ctx);
+                }
             } else if !installed_tools.is_empty()
                 && icons::action_button(
                     ui,
@@ -638,6 +672,16 @@ pub fn render_switcher_page(
                             }
                         }
                     }
+                    crate::ui::balance_badge::render_balance_badge(
+                        ui,
+                        app,
+                        root_ctx,
+                        &p.base_url,
+                        &p.api_key,
+                        p.is_official,
+                        p.balance_mode,
+                        t,
+                    );
                 });
 
                 if !p.notes.is_empty() {
@@ -1015,6 +1059,22 @@ fn render_editor_card(
                         ui.end_row();
                     }
                     _ => {}
+                }
+
+                if !app.switcher_editor.is_official {
+                    ui.label(
+                        RichText::new(lang.tr("余额查询:", "Balance:"))
+                            .size(11.0)
+                            .color(t.text_muted),
+                    );
+                    crate::ui::balance_badge::render_balance_mode_selector(
+                        ui,
+                        &mut app.switcher_editor.balance_mode,
+                        &app.switcher_editor.base_url,
+                        lang,
+                        t,
+                    );
+                    ui.end_row();
                 }
 
                 ui.label(RichText::new(lang.tr("备注:", "Notes:")).size(11.0).color(t.text_muted));

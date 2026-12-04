@@ -182,6 +182,7 @@ pub fn render_hub_view(
         render_endpoint_card(
             app,
             ui,
+            root_ctx,
             ep,
             installed_tools,
             t,
@@ -228,6 +229,7 @@ pub fn render_hub_view(
 fn render_endpoint_card(
     app: &mut TokenHudApp,
     ui: &mut egui::Ui,
+    root_ctx: &egui::Context,
     ep: &ApiKeyEndpoint,
     installed_tools: &[SwitchTool],
     t: &ThemeTokens,
@@ -454,6 +456,16 @@ fn render_endpoint_card(
                         }
                     }
                 }
+                crate::ui::balance_badge::render_balance_badge(
+                    ui,
+                    app,
+                    root_ctx,
+                    &ep.base_url,
+                    &ep.api_key,
+                    false,
+                    ep.balance_mode,
+                    t,
+                );
             });
 
             // 目标工具部署条：点击单个工具可单独下发该工具配置
@@ -736,6 +748,20 @@ fn render_endpoint_editor(
                         app.endpoint_editor.models.clear();
                     }
                 });
+                ui.end_row();
+
+                ui.label(
+                    RichText::new(lang.tr("余额查询:", "Balance:"))
+                        .size(11.0)
+                        .color(t.text_muted),
+                );
+                crate::ui::balance_badge::render_balance_mode_selector(
+                    ui,
+                    &mut app.endpoint_editor.balance_mode,
+                    &app.endpoint_editor.base_url,
+                    lang,
+                    t,
+                );
                 ui.end_row();
 
                 ui.label(
