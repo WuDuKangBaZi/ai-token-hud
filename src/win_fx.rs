@@ -415,6 +415,7 @@ pub fn trim_working_set() {}
 // ================= 跨平台单实例互斥锁与本地 IPC 控制 =================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 pub enum IpcCommand {
     Show,
     Hide,
@@ -424,6 +425,7 @@ pub enum IpcCommand {
     Settings(usize),
 }
 
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 pub fn parse_ipc_command(raw: &str) -> Option<IpcCommand> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -491,8 +493,232 @@ fn runtime_file_path(filename: &str) -> PathBuf {
     std::env::temp_dir().join(format!("ai-token-hud-{uid}-{filename}"))
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn dispatch_ipc_command(cmd: IpcCommand, ctx: &eframe::egui::Context) {
+    use std::sync::atomic::Ordering;
+    match cmd {
+        IpcCommand::Show => crate::tray::show_hud(),
+        IpcCommand::Hide => crate::tray::hide_hud(),
+        IpcCommand::Toggle => crate::tray::toggle_hud_visibility(),
+        IpcCommand::ClickThrough => {
+            crate::tray::TOGGLE_CLICK_THROUGH_FLAG.store(true, Ordering::SeqCst);
+        }
+        IpcCommand::Flyout => {
+            crate::hotkeys::TOGGLE_FLYOUT_FLAG.store(true, Ordering::SeqCst);
+        }
+        IpcCommand::Settings(tab) => {
+            crate::tray::PENDING_SETTINGS_TAB.store(tab.min(6) as i8, Ordering::SeqCst);
+            crate::tray::show_hud_and_open_settings();
+        }
+    }
+    ctx.request_repaint();
+}
+
 #[cfg(target_os = "windows")]
-pub fn try_acquire_single_instance_with_cmd(_ipc_cmd: Option<&str>) -> Option<SingleInstanceGuard> {
+static IPC_SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn windows_ipc_pipe_name_with_suffix(suffix: &str) -> String {
+    let mut clean = String::new();
+    for ch in suffix.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            clean.push(ch);
+        } else {
+            clean.push('_');
+        }
+    }
+    if clean.is_empty() {
+        clean = "default".to_string();
+    }
+    format!(r"\\.\pipe\AiTokenHud_Ipc_v1_{}", clean)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_ipc_pipe_name() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "default".to_string());
+    windows_ipc_pipe_name_with_suffix(&user)
+}
+
+#[cfg(target_os = "windows")]
+fn try_send_windows_ipc(pipe_name: &str, cmd: &str) -> bool {
+    use core::ffi::c_void;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const ERROR_PIPE_BUSY: u32 = 231;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *const c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: isize,
+        ) -> isize;
+        fn WaitNamedPipeW(lpNamedPipeName: *const u16, nTimeOut: u32) -> i32;
+        fn WriteFile(
+            hFile: isize,
+            lpBuffer: *const u8,
+            nNumberOfBytesToWrite: u32,
+            lpNumberOfBytesWritten: *mut u32,
+            lpOverlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(hObject: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let wide: Vec<u16> = OsStr::new(pipe_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            core::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            0,
+        );
+        if handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY {
+            if WaitNamedPipeW(wide.as_ptr(), 300) != 0 {
+                handle = CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_WRITE,
+                    0,
+                    core::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    0,
+                );
+            }
+        }
+        if handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let payload = format!("{}\n", cmd);
+        let mut written: u32 = 0;
+        let ok = WriteFile(
+            handle,
+            payload.as_ptr(),
+            payload.len() as u32,
+            &mut written,
+            core::ptr::null_mut(),
+        );
+        let _ = CloseHandle(handle);
+        ok != 0 && written == payload.len() as u32
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn create_windows_ipc_pipe(pipe_name: &str) -> isize {
+    use core::ffi::c_void;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            lpName: *const u16,
+            dwOpenMode: u32,
+            dwPipeMode: u32,
+            nMaxInstances: u32,
+            nOutBufferSize: u32,
+            nInBufferSize: u32,
+            nDefaultTimeOut: u32,
+            lpSecurityAttributes: *const c_void,
+        ) -> isize;
+    }
+
+    let wide: Vec<u16> = OsStr::new(pipe_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_INBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            255,
+            512,
+            512,
+            0,
+            core::ptr::null(),
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn accept_and_read_windows_ipc(pipe: isize) -> Option<String> {
+    use core::ffi::c_void;
+    use std::sync::atomic::Ordering;
+
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const ERROR_NO_DATA: u32 = 232;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ConnectNamedPipe(hNamedPipe: isize, lpOverlapped: *mut c_void) -> i32;
+        fn DisconnectNamedPipe(hNamedPipe: isize) -> i32;
+        fn ReadFile(
+            hFile: isize,
+            lpBuffer: *mut u8,
+            nNumberOfBytesToRead: u32,
+            lpNumberOfBytesRead: *mut u32,
+            lpOverlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(hObject: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    unsafe {
+        let connected = ConnectNamedPipe(pipe, core::ptr::null_mut());
+        if connected == 0 {
+            let err = GetLastError();
+            if err != ERROR_PIPE_CONNECTED && err != ERROR_NO_DATA {
+                let _ = CloseHandle(pipe);
+                return None;
+            }
+        }
+        if IPC_SHUTDOWN.load(Ordering::SeqCst) {
+            let _ = DisconnectNamedPipe(pipe);
+            let _ = CloseHandle(pipe);
+            return None;
+        }
+        let mut buf = [0u8; 512];
+        let mut read_bytes: u32 = 0;
+        let ok = ReadFile(
+            pipe,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut read_bytes,
+            core::ptr::null_mut(),
+        );
+        let _ = DisconnectNamedPipe(pipe);
+        let _ = CloseHandle(pipe);
+        if ok != 0 && read_bytes > 0 {
+            Some(String::from_utf8_lossy(&buf[..read_bytes as usize]).to_string())
+        } else {
+            Some(String::new())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn try_acquire_single_instance_with_cmd(ipc_cmd: Option<&str>) -> Option<SingleInstanceGuard> {
     if cfg!(test) {
         return Some(SingleInstanceGuard { handle: 0 });
     }
@@ -523,14 +749,17 @@ pub fn try_acquire_single_instance_with_cmd(_ipc_cmd: Option<&str>) -> Option<Si
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);
-            let title: Vec<u16> = OsStr::new("AI Token HUD Bar")
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let hwnd = FindWindowW(core::ptr::null(), title.as_ptr());
-            if !hwnd.is_null() {
-                ShowWindow(hwnd, SW_SHOW);
-                SetForegroundWindow(hwnd);
+            let cmd = ipc_cmd.unwrap_or("SHOW");
+            if !try_send_windows_ipc(&windows_ipc_pipe_name(), cmd) {
+                let title: Vec<u16> = OsStr::new("AI Token HUD Bar")
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let hwnd = FindWindowW(core::ptr::null(), title.as_ptr());
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetForegroundWindow(hwnd);
+                }
             }
             return None;
         }
@@ -603,6 +832,40 @@ pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
     try_acquire_single_instance_with_cmd(None)
 }
 
+#[cfg(target_os = "windows")]
+pub fn start_ipc_server(ctx: eframe::egui::Context) {
+    if cfg!(test) {
+        return;
+    }
+    use std::sync::atomic::Ordering;
+
+    IPC_SHUTDOWN.store(false, Ordering::SeqCst);
+    let pipe_name = windows_ipc_pipe_name();
+    let _ = std::thread::Builder::new()
+        .name("ai-token-hud-ipc".to_string())
+        .spawn(move || {
+            loop {
+                if IPC_SHUTDOWN.load(Ordering::SeqCst) {
+                    break;
+                }
+                let pipe = create_windows_ipc_pipe(&pipe_name);
+                if pipe == -1 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                }
+                let Some(line) = accept_and_read_windows_ipc(pipe) else {
+                    if IPC_SHUTDOWN.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    continue;
+                };
+                if let Some(cmd) = parse_ipc_command(&line) {
+                    dispatch_ipc_command(cmd, &ctx);
+                }
+            }
+        });
+}
+
 #[cfg(target_os = "linux")]
 pub fn start_ipc_server(ctx: eframe::egui::Context) {
     if cfg!(test) {
@@ -611,7 +874,6 @@ pub fn start_ipc_server(ctx: eframe::egui::Context) {
     use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::Ordering;
 
     let sock_path = runtime_file_path("ipc.sock");
     let _ = std::fs::remove_file(&sock_path);
@@ -628,32 +890,23 @@ pub fn start_ipc_server(ctx: eframe::egui::Context) {
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
                     if let Some(cmd) = parse_ipc_command(&line) {
-                        match cmd {
-                            IpcCommand::Show => crate::tray::show_hud(),
-                            IpcCommand::Hide => crate::tray::hide_hud(),
-                            IpcCommand::Toggle => crate::tray::toggle_hud_visibility(),
-                            IpcCommand::ClickThrough => {
-                                crate::tray::TOGGLE_CLICK_THROUGH_FLAG.store(true, Ordering::SeqCst);
-                                ctx.request_repaint();
-                            }
-                            IpcCommand::Flyout => {
-                                crate::hotkeys::TOGGLE_FLYOUT_FLAG.store(true, Ordering::SeqCst);
-                                ctx.request_repaint();
-                            }
-                            IpcCommand::Settings(tab) => {
-                                crate::tray::PENDING_SETTINGS_TAB.store(tab.min(6) as i8, Ordering::SeqCst);
-                                crate::tray::show_hud_and_open_settings();
-                                ctx.request_repaint();
-                            }
-                        }
+                        dispatch_ipc_command(cmd, &ctx);
                     }
                 }
             }
         });
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn start_ipc_server(_ctx: eframe::egui::Context) {}
+
+#[cfg(target_os = "windows")]
+pub fn cleanup_ipc_socket() {
+    if !cfg!(test) {
+        IPC_SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = try_send_windows_ipc(&windows_ipc_pipe_name(), "");
+    }
+}
 
 #[cfg(target_os = "linux")]
 pub fn cleanup_ipc_socket() {
@@ -662,7 +915,7 @@ pub fn cleanup_ipc_socket() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn cleanup_ipc_socket() {}
 
 // ================= 跨平台屏幕几何、DPI 与工作区磁吸 =================
@@ -1223,5 +1476,18 @@ mod tests {
 
         let vbounds = virtual_screen_bounds(&monitors, 1.0).unwrap();
         assert_eq!(vbounds, [0.0, 0.0, 4480.0, 1440.0]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_named_pipe_ipc_roundtrip() {
+        let pipe_name = windows_ipc_pipe_name_with_suffix(&format!("test_{}", std::process::id()));
+        let pipe = create_windows_ipc_pipe(&pipe_name);
+        assert_ne!(pipe, -1, "CreateNamedPipeW should succeed for test pipe");
+
+        let server_handle = std::thread::spawn(move || accept_and_read_windows_ipc(pipe));
+        assert!(try_send_windows_ipc(&pipe_name, "SETTINGS:4"));
+        let received = server_handle.join().unwrap().unwrap();
+        assert_eq!(parse_ipc_command(&received), Some(IpcCommand::Settings(4)));
     }
 }

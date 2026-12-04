@@ -397,58 +397,7 @@ pub fn generate_profile_id(tool: SwitchTool) -> String {
     format!("{}-{}-{}", tool.id(), ts, seq)
 }
 
-/// 原子写入本地配置文件（写临时文件后重命名；Unix 下对敏感文件限制 0600 权限）
-pub fn atomic_write_file(path: &Path, content: &str, sensitive: bool) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("创建目录失败 ({}): {}", parent.display(), e))?;
-    }
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config");
-    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!(
-        "{}.ai-token-hud.tmp.{}.{}",
-        file_name,
-        std::process::id(),
-        seq
-    ));
-
-    fs::write(&tmp_path, content.as_bytes())
-        .map_err(|e| format!("写入临时文件失败 ({}): {}", tmp_path.display(), e))?;
-
-    #[cfg(unix)]
-    if sensitive {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = sensitive;
-
-    if let Err(rename_err) = fs::rename(&tmp_path, path) {
-        // Windows 上跨卷或部分占用场景下回退直接写目标并清理临时文件
-        let write_res = fs::write(path, content.as_bytes());
-        let _ = fs::remove_file(&tmp_path);
-        write_res.map_err(|e| {
-            format!(
-                "写入配置文件失败 ({}): {} (rename: {})",
-                path.display(),
-                e,
-                rename_err
-            )
-        })?;
-    }
-
-    #[cfg(unix)]
-    if sensitive {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-
-    Ok(())
-}
+pub use crate::fs_util::atomic_write_file;
 
 /// 首次修改前自动将原配置备份至 `<backup_root>/<tool_id>/<filename>.initial.bak`
 pub fn backup_file_once(src: &Path, backup_root: &Path, tool_id: &str) -> Result<(), String> {

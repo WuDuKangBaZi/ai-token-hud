@@ -28,6 +28,7 @@ pub struct ReleaseInfo {
     pub body: String,
     pub html_url: String,
     pub asset: Option<ReleaseAsset>,
+    pub checksum_asset: Option<ReleaseAsset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +239,268 @@ fn is_ignored_auxiliary_asset(lower_name: &str) -> bool {
         || lower_name.ends_with(".pdb")
 }
 
+/// 从 Release 资产列表中匹配目标安装包对应的 SHA-256 校验文件（优先同名 `.sha256`，次选 `SHA256SUMS.txt` / `checksums.txt`）
+pub fn select_checksum_asset<'a>(
+    assets: &'a [ReleaseAsset],
+    target_asset_name: &str,
+) -> Option<&'a ReleaseAsset> {
+    let valid_assets: Vec<&ReleaseAsset> = assets
+        .iter()
+        .filter(|a| !a.download_url.trim().is_empty())
+        .collect();
+    let expected_sidecar = format!("{}.sha256", target_asset_name.trim());
+    if let Some(a) = valid_assets
+        .iter()
+        .find(|a| a.name.trim().eq_ignore_ascii_case(&expected_sidecar))
+    {
+        return Some(*a);
+    }
+    if let Some(a) = valid_assets
+        .iter()
+        .find(|a| a.name.trim().eq_ignore_ascii_case("SHA256SUMS.txt"))
+    {
+        return Some(*a);
+    }
+    valid_assets
+        .iter()
+        .find(|a| a.name.trim().eq_ignore_ascii_case("checksums.txt"))
+        .copied()
+}
+
+/// 校验更新下载 URL 必须为 HTTPS 且属于 GitHub 官方资产域名
+pub fn is_allowed_download_url(url: &str) -> bool {
+    let Ok(parsed) = http_client::parse_http_url(url) else {
+        return false;
+    };
+    if !parsed.is_https {
+        return false;
+    }
+    let host = parsed.host.to_ascii_lowercase();
+    if host.is_empty() || host.contains('@') {
+        return false;
+    }
+    host == "github.com" || host.ends_with(".githubusercontent.com")
+}
+
+const SHA256_INIT: [u32; 8] = [
+    0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+    0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+];
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+    0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+    0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+    0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+    0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+    0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+    0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+];
+
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: SHA256_INIT,
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], chunk: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, word) in w[..16].iter_mut().enumerate() {
+            let off = i * 4;
+            *word = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let chunk = self.block;
+                Self::compress(&mut self.state, &chunk);
+                self.block_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut chunk = [0u8; 64];
+            chunk.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &chunk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.block_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let total_bits = self.total_bytes.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            self.block[self.block_len..].fill(0);
+            let chunk = self.block;
+            Self::compress(&mut self.state, &chunk);
+            self.block_len = 0;
+        }
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        let chunk = self.block;
+        Self::compress(&mut self.state, &chunk);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("无法打开待校验文件 ({}): {}", path.display(), e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取待校验文件失败 ({}): {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{:02x}", b));
+    }
+    Ok(hex)
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 从 `.sha256` 或 `SHA256SUMS.txt` 内容中解析目标安装包对应的 64 位小写 SHA-256 摘要
+pub fn parse_expected_sha256(content: &str, target_asset_name: &str) -> Option<String> {
+    let target_fname = Path::new(target_asset_name.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(target_asset_name.trim());
+    let cleaned = content.trim_start_matches('\u{feff}');
+    let mut non_empty_lines = 0usize;
+    let mut bare_candidates: Vec<String> = Vec::new();
+
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        non_empty_lines += 1;
+
+        let (hash_tok, rest) = match line.find(char::is_whitespace) {
+            Some(idx) => (&line[..idx], line[idx..].trim()),
+            None => (line, ""),
+        };
+        if !is_valid_sha256_hex(hash_tok) {
+            continue;
+        }
+        let hash_lower = hash_tok.to_ascii_lowercase();
+        if rest.is_empty() {
+            bare_candidates.push(hash_lower);
+        } else {
+            let file_spec = rest.trim_start_matches('*').trim();
+            let base = file_spec.rsplit(['/', '\\']).next().unwrap_or(file_spec);
+            if base.eq_ignore_ascii_case(target_fname) {
+                return Some(hash_lower);
+            }
+        }
+    }
+
+    if non_empty_lines == 1 && bare_candidates.len() == 1 {
+        return bare_candidates.into_iter().next();
+    }
+    None
+}
+
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&expected) {
+        return Err("无效的 SHA-256 预期摘要格式".to_string());
+    }
+    let actual = sha256_file_hex(path)?;
+    if actual != expected {
+        return Err(format!(
+            "安装包 SHA-256 校验失败（预期 {}，实际 {}），已中止安装",
+            expected, actual
+        ));
+    }
+    Ok(())
+}
+
 /// 按当前操作系统与架构筛选最匹配的 GitHub Release 资产
 pub fn select_platform_asset<'a>(
     assets: &'a [ReleaseAsset],
@@ -395,12 +658,16 @@ pub fn parse_release_json(
     }
 
     let matched = select_platform_asset(&assets, target_os, target_arch).cloned();
+    let checksum_asset = matched
+        .as_ref()
+        .and_then(|a| select_checksum_asset(&assets, &a.name).cloned());
     Ok(ReleaseInfo {
         tag_name,
         name,
         body,
         html_url,
         asset: matched,
+        checksum_asset,
     })
 }
 
@@ -670,15 +937,72 @@ pub fn replace_binary_safely(
     }
 }
 
-/// 后台工作线程执行：下载 -> 解压 -> 校验魔数 -> 安全替换 -> 通知 UI 重启
+/// 后台工作线程执行：URL/SHA-256 校验 -> 下载 -> 校验摘要 -> 解压 -> 校验魔数 -> 安全替换 -> 通知 UI 重启
 pub fn download_and_install_update<F>(info: &ReleaseInfo, mut emit: F)
 where
     F: FnMut(UpdateEvent),
 {
+    let fail = |emit: &mut F, message: String| {
+        crate::fs_util::log_error("updater", &message);
+        emit(UpdateEvent::Failed { message });
+    };
+
     let Some(asset) = info.asset.as_ref() else {
-        emit(UpdateEvent::Failed {
-            message: "当前 Release 未包含适配本机平台的安装包，请前往 GitHub 手动下载".to_string(),
-        });
+        fail(
+            &mut emit,
+            "当前 Release 未包含适配本机平台的安装包，请前往 GitHub 手动下载".to_string(),
+        );
+        return;
+    };
+
+    if !is_allowed_download_url(&asset.download_url) {
+        fail(
+            &mut emit,
+            format!(
+                "更新安装包下载地址不受信任 ({})，已中止更新",
+                asset.download_url
+            ),
+        );
+        return;
+    }
+
+    let Some(checksum_asset) = info.checksum_asset.as_ref() else {
+        fail(
+            &mut emit,
+            "当前 Release 缺少 .sha256 / SHA256SUMS.txt 校验文件，无法验证完整性，请前往 GitHub Releases 手动下载"
+                .to_string(),
+        );
+        return;
+    };
+
+    if !is_allowed_download_url(&checksum_asset.download_url) {
+        fail(
+            &mut emit,
+            format!(
+                "校验文件下载地址不受信任 ({})，已中止更新",
+                checksum_asset.download_url
+            ),
+        );
+        return;
+    }
+
+    let checksum_bytes = match http_client::get_bytes_with_headers(
+        &checksum_asset.download_url,
+        &[("Accept", "text/plain, application/octet-stream")],
+        30,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            fail(&mut emit, format!("下载 SHA-256 校验文件失败: {}", e));
+            return;
+        }
+    };
+    let checksum_text = String::from_utf8_lossy(&checksum_bytes);
+    let Some(expected_sha256) = parse_expected_sha256(&checksum_text, &asset.name) else {
+        fail(
+            &mut emit,
+            format!("未能从 {} 解析出 {} 的 SHA-256 摘要", checksum_asset.name, asset.name),
+        );
         return;
     };
 
@@ -688,9 +1012,7 @@ where
     ));
     let _ = fs::remove_dir_all(&work_dir);
     if let Err(e) = fs::create_dir_all(&work_dir) {
-        emit(UpdateEvent::Failed {
-            message: format!("创建更新临时目录失败: {}", e),
-        });
+        fail(&mut emit, format!("创建更新临时目录失败: {}", e));
         return;
     }
 
@@ -716,7 +1038,13 @@ where
 
     if let Err(e) = dl_res {
         let _ = fs::remove_dir_all(&work_dir);
-        emit(UpdateEvent::Failed { message: e });
+        fail(&mut emit, e);
+        return;
+    }
+
+    if let Err(e) = verify_file_sha256(&archive_path, &expected_sha256) {
+        let _ = fs::remove_dir_all(&work_dir);
+        fail(&mut emit, e);
         return;
     }
 
@@ -731,14 +1059,14 @@ where
         Ok(p) => p,
         Err(e) => {
             let _ = fs::remove_dir_all(&work_dir);
-            emit(UpdateEvent::Failed { message: e });
+            fail(&mut emit, e);
             return;
         }
     };
 
     if let Err(e) = validate_binary_magic(&extracted_bin, std::env::consts::OS, MIN_VALID_BINARY_BYTES) {
         let _ = fs::remove_dir_all(&work_dir);
-        emit(UpdateEvent::Failed { message: e });
+        fail(&mut emit, e);
         return;
     }
 
@@ -747,16 +1075,14 @@ where
         Ok(p) => p,
         Err(e) => {
             let _ = fs::remove_dir_all(&work_dir);
-            emit(UpdateEvent::Failed {
-                message: format!("获取当前可执行文件路径失败: {}", e),
-            });
+            fail(&mut emit, format!("获取当前可执行文件路径失败: {}", e));
             return;
         }
     };
 
     if let Err(e) = replace_binary_safely(&current_exe, &extracted_bin, std::env::consts::OS) {
         let _ = fs::remove_dir_all(&work_dir);
-        emit(UpdateEvent::Failed { message: e });
+        fail(&mut emit, e);
         return;
     }
 
@@ -816,18 +1142,100 @@ mod tests {
           "html_url": "https://github.com/WuDuKangBaZi/ai-token-hud/releases/tag/v0.4.0",
           "body": "## Highlights\n- Feature A\n- Feature B",
           "assets": [
-            { "name": "ai-token-hud-v0.4.0-windows-x64.zip.sha256", "browser_download_url": "https://example.com/win.sha256", "size": 64 },
-            { "name": "ai-token-hud-v0.4.0-windows-x64.zip", "browser_download_url": "https://example.com/win.zip", "size": 9000000 },
-            { "name": "ai-token-hud-v0.4.0-linux-x64.tar.gz", "browser_download_url": "https://example.com/linux.tar.gz", "size": 8000000 }
+            { "name": "ai-token-hud-v0.4.0-windows-x64.zip.sha256", "browser_download_url": "https://github.com/WuDuKangBaZi/ai-token-hud/releases/download/v0.4.0/win.sha256", "size": 64 },
+            { "name": "ai-token-hud-v0.4.0-windows-x64.zip", "browser_download_url": "https://github.com/WuDuKangBaZi/ai-token-hud/releases/download/v0.4.0/win.zip", "size": 9000000 },
+            { "name": "ai-token-hud-v0.4.0-linux-x64.tar.gz", "browser_download_url": "https://github.com/WuDuKangBaZi/ai-token-hud/releases/download/v0.4.0/linux.tar.gz", "size": 8000000 },
+            { "name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/WuDuKangBaZi/ai-token-hud/releases/download/v0.4.0/SHA256SUMS.txt", "size": 256 }
           ]
         }"###;
 
         let win = parse_release_json(json, "windows", "x86_64").unwrap();
         assert_eq!(win.tag_name, "v0.4.0");
         assert_eq!(win.asset.unwrap().name, "ai-token-hud-v0.4.0-windows-x64.zip");
+        assert_eq!(win.checksum_asset.unwrap().name, "ai-token-hud-v0.4.0-windows-x64.zip.sha256");
 
         let lin = parse_release_json(json, "linux", "x86_64").unwrap();
         assert_eq!(lin.asset.unwrap().name, "ai-token-hud-v0.4.0-linux-x64.tar.gz");
+        assert_eq!(lin.checksum_asset.unwrap().name, "SHA256SUMS.txt");
+    }
+
+    #[test]
+    fn test_sha256_nist_vectors() {
+        let to_hex = |bytes: [u8; 32]| -> String {
+            bytes.iter().map(|b| format!("{:02x}", b)).collect()
+        };
+        assert_eq!(
+            to_hex(sha256_bytes(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            to_hex(sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            to_hex(sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn test_allowed_download_urls() {
+        assert!(is_allowed_download_url(
+            "https://github.com/WuDuKangBaZi/ai-token-hud/releases/download/v0.3.0/app.zip"
+        ));
+        assert!(is_allowed_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/12345"
+        ));
+        assert!(!is_allowed_download_url(
+            "http://github.com/WuDuKangBaZi/ai-token-hud/releases/download/v0.3.0/app.zip"
+        ));
+        assert!(!is_allowed_download_url("https://example.com/app.zip"));
+        assert!(!is_allowed_download_url("https://evilgithub.com/app.zip"));
+        assert!(!is_allowed_download_url("https://evilgithubusercontent.com/app.zip"));
+    }
+
+    #[test]
+    fn test_parse_expected_sha256_and_verify_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_token_hud_updater_sha_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let file_path = dir.join("ai-token-hud-v0.4.0-windows-x64.zip");
+        fs::write(&file_path, b"abc").unwrap();
+        let abc_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        let sidecar = format!("{}  ai-token-hud-v0.4.0-windows-x64.zip\n", abc_hex.to_ascii_uppercase());
+        assert_eq!(
+            parse_expected_sha256(&sidecar, "ai-token-hud-v0.4.0-windows-x64.zip").as_deref(),
+            Some(abc_hex)
+        );
+
+        let sums = format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  ai-token-hud-v0.4.0-linux-x64.tar.gz\n\
+             {} *./dist/ai-token-hud-v0.4.0-windows-x64.zip\n",
+            abc_hex
+        );
+        assert_eq!(
+            parse_expected_sha256(&sums, "ai-token-hud-v0.4.0-windows-x64.zip").as_deref(),
+            Some(abc_hex)
+        );
+        assert_eq!(
+            parse_expected_sha256(&format!("  {}\n", abc_hex), "any.zip").as_deref(),
+            Some(abc_hex)
+        );
+        assert!(parse_expected_sha256(&format!("{}\n{}", abc_hex, abc_hex), "other.zip").is_none());
+
+        assert!(verify_file_sha256(&file_path, abc_hex).is_ok());
+        assert!(verify_file_sha256(
+            &file_path,
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

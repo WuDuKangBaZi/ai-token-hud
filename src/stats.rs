@@ -1297,23 +1297,76 @@ mod tests {
 
     #[test]
     fn test_model_period_costs() {
-        let config = HudConfig::load();
+        let mut config = HudConfig::default();
+        config.driver_mode = "native".to_string();
+        config.view_mode = "cost".to_string();
+
         let mut collector = TokenCollector::default();
-        collector.sync(&config);
+        let bounds = PeriodBounds::current();
+        let today_ts = bounds.today_start + 60;
+        let last_month_ts = bounds.last_month_start + 12 * 3600;
+
+        let make_rec = |id: &str, app_type: &str, model: &str, input: i64, output: i64, ts: i64| {
+            crate::collector::TokenRecord {
+                request_id: id.to_string(),
+                session_id: format!("sess-{}", id),
+                app_type: app_type.to_string(),
+                model: model.to_string(),
+                reasoning_effort: String::new(),
+                input_tokens: input,
+                output_tokens: output,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                total_tokens: input + output,
+                total_cost_usd: 0.0,
+                latency_ms: 1000,
+                created_at: ts,
+            }
+        };
+
+        collector.records.push(make_rec("t1", "agy", "gemini-4-neon-high", 10_000, 2_000, today_ts));
+        collector.records.push(make_rec("t2", "agy", "gemini-4-neon-xhigh", 5_000, 1_000, today_ts + 30));
+        collector.records.push(make_rec("t3", "claude", "claude-opus-5-5", 8_000, 1_500, today_ts + 60));
+
+        collector.native_scanner.daily_archive.add_record(&make_rec(
+            "lm1",
+            "agy",
+            "gemini-4-neon-high",
+            20_000,
+            4_000,
+            last_month_ts,
+        ));
+        collector.native_scanner.daily_archive.add_record(&make_rec(
+            "lm2",
+            "codex",
+            "gpt-5.4",
+            15_000,
+            3_000,
+            last_month_ts + 60,
+        ));
 
         let period_costs = StatsEngine::get_model_period_costs(&collector, &config);
-        println!("Period costs count: {}", period_costs.len());
+        assert_eq!(period_costs.len(), 3);
+
         let mut seen_short = std::collections::HashSet::new();
         for m in &period_costs {
-            println!(
-                "Model: {:20} ({:14}) | 当天: ${:.2} | 本周: ${:.2} | 当月: ${:.2} | 上月: ${:.2} | 全部: ${:.2}",
-                m.raw_model, m.short_name, m.today_cost, m.week_cost, m.month_cost, m.last_month_cost, m.total_cost
-            );
-            assert!(m.total_cost >= m.today_cost);
-            assert!(m.total_cost >= m.month_cost);
+            assert!(m.total_cost + 1e-9 >= m.today_cost);
+            assert!(m.total_cost + 1e-9 >= m.month_cost);
             assert!(seen_short.insert(m.short_name.clone()), "发现重复的模型显示名: {}", m.short_name);
         }
-        assert!(!period_costs.is_empty());
+
+        let neon = period_costs.iter().find(|m| m.short_name == "Gemini 4 Neon").unwrap();
+        assert!(neon.today_cost > 0.0);
+        assert!(neon.last_month_cost > 0.0);
+        assert!(neon.total_cost > neon.today_cost);
+
+        let opus = period_costs.iter().find(|m| m.short_name == "Opus 5.5").unwrap();
+        assert!(opus.today_cost > 0.0);
+        assert_eq!(opus.last_month_cost, 0.0);
+
+        let gpt = period_costs.iter().find(|m| m.short_name == "GPT-5.4").unwrap();
+        assert_eq!(gpt.today_cost, 0.0);
+        assert!(gpt.last_month_cost > 0.0);
     }
 
     #[test]

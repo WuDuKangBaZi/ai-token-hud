@@ -231,6 +231,7 @@ pub struct NativeScanner {
     pub(crate) cursors_dirty: bool,
     pub(crate) archive_dirty: bool,
     pub(crate) today_dirty: bool,
+    pub(crate) historical_archive_dirty: bool,
     last_flush: Option<Instant>,
 }
 
@@ -265,6 +266,7 @@ impl NativeScanner {
             cursors_dirty: false,
             archive_dirty: false,
             today_dirty: false,
+            historical_archive_dirty: false,
             last_flush: None,
         }
     }
@@ -355,8 +357,13 @@ impl NativeScanner {
             cursors_dirty: false,
             archive_dirty: false,
             today_dirty: false,
+            historical_archive_dirty: false,
             last_flush: None,
         }
+    }
+
+    pub fn take_historical_archive_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.historical_archive_dirty, false)
     }
 
     pub fn load_daily_archive() -> NativeDailyArchive {
@@ -564,6 +571,9 @@ impl NativeScanner {
         self.dirty_daily_keys.insert(daily_key);
         self.dirty_session_day_keys.insert(sess_key);
         *archive_dirty = true;
+        if today_start > 0 && rec.created_at < today_start {
+            self.historical_archive_dirty = true;
+        }
 
         if today_start <= 0 || rec.created_at >= today_start {
             if today_start > 0 {
@@ -843,12 +853,23 @@ impl NativeScanner {
             home.join(".gemini").join("antigravity").join("brain"),
             home.join(".gemini").join("antigravity-cli").join("brain"),
         ];
+        self.scan_antigravity_roots(&roots, config, today_start, records, cursor_dirty, archive_dirty);
+    }
 
+    fn scan_antigravity_roots(
+        &mut self,
+        roots: &[PathBuf],
+        config: &HudConfig,
+        today_start: i64,
+        records: &mut Vec<TokenRecord>,
+        cursor_dirty: &mut bool,
+        archive_dirty: &mut bool,
+    ) {
         for root in roots {
             if !root.exists() {
                 continue;
             }
-            let Ok(conv_dirs) = fs::read_dir(&root) else { continue; };
+            let Ok(conv_dirs) = fs::read_dir(root) else { continue; };
             for c_entry in conv_dirs.flatten() {
                 let conv_path = c_entry.path();
                 if !conv_path.is_dir() {
@@ -1270,7 +1291,7 @@ impl NativeScanner {
         if is_zst {
             if let Ok(decoder) = zstd::stream::read::Decoder::new(file) {
                 let reader = BufReader::new(decoder);
-                for (idx, l) in reader.lines().flatten().enumerate() {
+                for (idx, l) in reader.lines().map_while(Result::ok).enumerate() {
                     process_line(&l, idx as u64, self);
                 }
                 current_offset = meta.len();
@@ -1492,14 +1513,52 @@ mod tests {
 
     #[test]
     fn test_antigravity_session_parsing() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ai_token_hud_agy_roots_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let brain_dir = temp_dir.join("brain");
+        let logs_dir = brain_dir
+            .join("conv-fixture-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let transcript_path = logs_dir.join("transcript.jsonl");
+        fs::write(
+            &transcript_path,
+            concat!(
+                r#"{"type":"USER_INPUT","created_at":"2026-11-24T10:00:00Z","content":"hello"}"#, "\n",
+                r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-24T10:00:02Z","model":"gemini-4-neon-high","input_tokens":1200,"output_tokens":450,"cache_read_tokens":3000,"cache_creation_tokens":200}"#, "\n",
+                r#"{"type":"GENERIC","created_at":"2026-11-24T10:00:10Z"}"#, "\n",
+            ),
+        )
+        .unwrap();
+
         let config = HudConfig::default();
-        let mut scanner = NativeScanner::new();
+        let mut scanner = NativeScanner::new_ephemeral();
         let mut records = Vec::new();
         let mut cd = false;
         let mut ad = false;
-        scanner.scan_antigravity_sessions(&config, 0, &mut records, &mut cd, &mut ad);
-        println!("Test parsed {} Antigravity records", records.len());
-        assert!(!records.is_empty(), "Should parse actual Antigravity transcript records");
+        scanner.scan_antigravity_roots(&[brain_dir], &config, 0, &mut records, &mut cd, &mut ad);
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].app_type, "agy");
+        assert_eq!(records[0].session_id, "conv-fixture-1");
+        assert_eq!(records[0].model, "gemini-4-neon-high");
+        assert_eq!(records[0].reasoning_effort, "high");
+        assert_eq!(records[0].input_tokens, 1200);
+        assert_eq!(records[0].output_tokens, 450);
+        assert_eq!(records[0].cache_read_tokens, 3000);
+        assert_eq!(records[0].cache_creation_tokens, 200);
+        assert_eq!(records[0].total_tokens, 4850);
+        assert_eq!(records[0].latency_ms, 8_000);
+        assert!(records[0].total_cost_usd > 0.0);
+        assert!(cd);
+        assert!(ad);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1859,5 +1918,46 @@ mod tests {
         assert_eq!(recs.last().unwrap().reasoning_effort, "low");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_historical_archive_dirty_flag_on_past_record() {
+        let mut scanner = NativeScanner::new_ephemeral();
+        let today_start = 1_800_000_000i64;
+        let mut recs = Vec::new();
+        let mut a_dirty = false;
+
+        let make_rec = |id: &str, ts: i64| TokenRecord {
+            request_id: id.to_string(),
+            session_id: "sess-1".to_string(),
+            app_type: "claude".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            reasoning_effort: String::new(),
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 150,
+            total_cost_usd: 0.0,
+            latency_ms: 1000,
+            created_at: ts,
+        };
+
+        scanner.push_record_or_archive(
+            make_rec("today", today_start + 60),
+            today_start,
+            &mut recs,
+            &mut a_dirty,
+        );
+        assert!(!scanner.take_historical_archive_dirty());
+
+        scanner.push_record_or_archive(
+            make_rec("past", today_start - 120),
+            today_start,
+            &mut recs,
+            &mut a_dirty,
+        );
+        assert!(scanner.take_historical_archive_dirty());
+        assert!(!scanner.take_historical_archive_dirty());
     }
 }

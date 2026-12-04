@@ -407,12 +407,16 @@ pub fn load_cached_from_disk() -> Option<CatalogMeta> {
 
 pub fn save_cached_to_disk(catalog: &OnlinePricingCatalog) -> Result<(), String> {
     let p = cache_path();
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建缓存目录失败: {}", e))?;
-    }
-    let json = serde_json::to_string_pretty(catalog)
-        .map_err(|e| format!("序列化模型缓存失败: {}", e))?;
-    fs::write(&p, json).map_err(|e| format!("写入模型缓存失败: {}", e))
+    let json = serde_json::to_string_pretty(catalog).map_err(|e| {
+        let msg = format!("序列化模型缓存失败: {}", e);
+        crate::fs_util::log_error("pricing_catalog", &msg);
+        msg
+    })?;
+    crate::fs_util::atomic_write_file(&p, &json, false).map_err(|e| {
+        let msg = format!("写入模型缓存失败: {}", e);
+        crate::fs_util::log_error("pricing_catalog", &msg);
+        msg
+    })
 }
 
 pub fn apply_online_catalog(catalog: OnlinePricingCatalog) -> CatalogMeta {

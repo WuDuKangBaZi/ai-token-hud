@@ -32,6 +32,9 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Run Clippy (correctness & suspicious)
+        run: cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious -A clippy::style -A clippy::complexity -A clippy::perf
+
       - name: Run unit tests
         run: cargo test --locked
 
@@ -78,6 +81,9 @@ jobs:
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (correctness & suspicious)
+        run: cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious -A clippy::style -A clippy::complexity -A clippy::perf
 
       - name: Run unit tests
         run: cargo test --locked

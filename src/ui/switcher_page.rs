@@ -488,8 +488,18 @@ pub fn render_switcher_page(
                         );
                     }
                     if !p.model.is_empty() {
+                        let model_text = if p.extra_models.is_empty() {
+                            format!("{}: {}", lang.tr("模型", "Model"), p.model)
+                        } else {
+                            format!(
+                                "{}: {} (+{})",
+                                lang.tr("模型", "Model"),
+                                p.model,
+                                p.extra_models.len()
+                            )
+                        };
                         ui.label(
-                            RichText::new(format!("{}: {}", lang.tr("模型", "Model"), p.model))
+                            RichText::new(model_text)
                                 .font(theme::mono(10.8))
                                 .color(t.accent),
                         );
@@ -765,6 +775,56 @@ fn render_editor_card(
                             ));
                         });
                         ui.end_row();
+
+                        ui.label(
+                            RichText::new(lang.tr("Codex 目录模型:", "Codex Catalog:"))
+                                .size(11.0)
+                                .color(t.text_muted),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let catalog_count = usize::from(!app.switcher_editor.model.trim().is_empty())
+                                + app.switcher_editor.extra_models.len();
+                            pill_badge(
+                                ui,
+                                &if lang.is_en() {
+                                    format!("{} model(s)", catalog_count)
+                                } else {
+                                    format!("{} 个模型", catalog_count)
+                                },
+                                if catalog_count > 1 {
+                                    t.success
+                                } else {
+                                    t.accent
+                                },
+                                t,
+                            );
+                            if !app.switcher_editor.extra_models.is_empty() {
+                                if icons::action_button(
+                                    ui,
+                                    Icon::Reset,
+                                    lang.tr("仅保留默认", "Default Only"),
+                                    t.text_secondary,
+                                    t.input_bg,
+                                    t.row_hover,
+                                    t.border_subtle,
+                                    t.control_rounding,
+                                )
+                                .clicked()
+                                {
+                                    app.switcher_editor.extra_models.clear();
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(lang.tr(
+                                        "点击「获取模型」可自动同步全部可用模型到 Codex 下拉列表",
+                                        "Click 'Fetch Models' to sync all relay models to Codex picker",
+                                    ))
+                                    .size(10.5)
+                                    .color(t.text_dim),
+                                );
+                            }
+                        });
+                        ui.end_row();
                     }
                     SwitchTool::OpenCode if !app.switcher_editor.is_official => {
                         ui.label(RichText::new("Provider Key / NPM:").size(11.0).color(t.text_muted));
@@ -920,6 +980,70 @@ fn render_editor_card(
                                         .to_string(),
                                 ));
                             }
+                        } else if tool == SwitchTool::Codex && !app.switcher_editor.is_official {
+                            if icons::action_button(
+                                ui,
+                                Icon::Check,
+                                lang.tr("同步全部到 Codex", "Sync All to Codex"),
+                                t.success,
+                                t.card_bg,
+                                t.row_hover,
+                                t.border_subtle,
+                                t.control_rounding,
+                            )
+                            .clicked()
+                            {
+                                let all = app.switcher_editor.fetched_models.clone();
+                                if let Some(first) = all.first() {
+                                    if app.switcher_editor.model.trim().is_empty() {
+                                        app.switcher_editor.model = first.clone();
+                                    }
+                                }
+                                let primary = app.switcher_editor.model.trim().to_string();
+                                let mut seen = std::collections::HashSet::new();
+                                if !primary.is_empty() {
+                                    seen.insert(primary.to_ascii_lowercase());
+                                }
+                                app.switcher_editor.extra_models = all
+                                    .into_iter()
+                                    .filter(|m| {
+                                        let trimmed = m.trim();
+                                        !trimmed.is_empty()
+                                            && seen.insert(trimmed.to_ascii_lowercase())
+                                    })
+                                    .collect();
+                                app.switcher_editor.fetch_models_status = Some((
+                                    true,
+                                    lang.tr(
+                                        "已同步全部模型到 Codex 模型目录",
+                                        "Synced all models to Codex model catalog",
+                                    )
+                                    .to_string(),
+                                ));
+                            }
+                            if !app.switcher_editor.extra_models.is_empty()
+                                && icons::action_button(
+                                    ui,
+                                    Icon::Reset,
+                                    lang.tr("仅保留默认", "Default Only"),
+                                    t.text_secondary,
+                                    t.card_bg,
+                                    t.row_hover,
+                                    t.border_subtle,
+                                    t.control_rounding,
+                                )
+                                .clicked()
+                            {
+                                app.switcher_editor.extra_models.clear();
+                                app.switcher_editor.fetch_models_status = Some((
+                                    true,
+                                    lang.tr(
+                                        "已清空扩展模型，Codex 将仅展示当前默认模型",
+                                        "Cleared extra models; Codex will list default model only",
+                                    )
+                                    .to_string(),
+                                ));
+                            }
                         }
                     });
 
@@ -956,6 +1080,26 @@ fn render_editor_card(
                             (SwitchTool::Claude, 1) => app.switcher_editor.claude_opus = m,
                             (SwitchTool::Claude, 2) => app.switcher_editor.claude_sonnet = m,
                             (SwitchTool::Claude, 3) => app.switcher_editor.claude_haiku = m,
+                            (SwitchTool::Codex | SwitchTool::OpenCode, _)
+                                if !app.switcher_editor.is_official
+                                    && !app.switcher_editor.extra_models.is_empty() =>
+                            {
+                                let prev = app.switcher_editor.model.trim().to_string();
+                                if !prev.is_empty()
+                                    && !prev.eq_ignore_ascii_case(&m)
+                                    && !app
+                                        .switcher_editor
+                                        .extra_models
+                                        .iter()
+                                        .any(|e| e.eq_ignore_ascii_case(&prev))
+                                {
+                                    app.switcher_editor.extra_models.push(prev);
+                                }
+                                app.switcher_editor
+                                    .extra_models
+                                    .retain(|e| !e.eq_ignore_ascii_case(&m));
+                                app.switcher_editor.model = m;
+                            }
                             _ => app.switcher_editor.model = m,
                         }
                     }

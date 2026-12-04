@@ -460,11 +460,18 @@ impl HudConfig {
 
     pub fn save(&self) {
         let p = Self::config_path();
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(content) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(p, content);
+        match serde_json::to_string_pretty(self) {
+            Ok(content) => {
+                if let Err(e) = crate::fs_util::atomic_write_file(&p, &content, false) {
+                    crate::fs_util::log_error(
+                        "config",
+                        &format!("保存配置失败 ({}): {}", p.display(), e),
+                    );
+                }
+            }
+            Err(e) => {
+                crate::fs_util::log_error("config", &format!("序列化配置失败: {}", e));
+            }
         }
     }
 

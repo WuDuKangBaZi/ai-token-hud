@@ -170,18 +170,20 @@ impl HistoryCache {
             return;
         }
         let p = Self::cache_path();
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(content) = serde_json::to_string_pretty(self) {
-            let tmp = p.with_extension("json.tmp");
-            if fs::write(&tmp, &content).is_ok() {
-                if fs::rename(&tmp, &p).is_err() {
-                    let _ = fs::write(&p, &content);
-                    let _ = fs::remove_file(&tmp);
+        match serde_json::to_string_pretty(self) {
+            Ok(content) => {
+                if let Err(e) = crate::fs_util::atomic_write_file(&p, &content, false) {
+                    crate::fs_util::log_error(
+                        "history_cache",
+                        &format!("保存历史缓存失败 ({}): {}", p.display(), e),
+                    );
                 }
-            } else {
-                let _ = fs::write(&p, &content);
+            }
+            Err(e) => {
+                crate::fs_util::log_error(
+                    "history_cache",
+                    &format!("序列化历史缓存失败: {}", e),
+                );
             }
         }
     }

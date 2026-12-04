@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")] // 隐藏 Windows 控制台黑框
 
 mod config;
+mod fs_util;
 mod i18n;
 mod pricing_catalog;
 mod detector;
@@ -21,6 +22,8 @@ mod project_stats;
 mod switcher;
 mod updater;
 mod ui;
+mod app_async;
+mod app_switcher;
 mod app;
 
 use eframe::egui;
@@ -250,6 +253,7 @@ fn main() {
             Ok(Box::new(TokenHudApp::new(&cc.egui_ctx)))
         }),
     ) {
+        fs_util::log_error("main", &format!("AI Token HUD exited: {:?}", e));
         eprintln!("AI Token HUD exited: {:?}", e);
     }
 }
