@@ -779,7 +779,7 @@ pub fn try_acquire_single_instance_with_cmd(ipc_cmd: Option<&str>) -> Option<Sin
     use std::time::Duration;
 
     let lock_path = runtime_file_path("instance.lock");
-    let Ok(mut file) = OpenOptions::new().create(true).read(true).write(true).open(&lock_path) else {
+    let Ok(mut file) = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path) else {
         return Some(SingleInstanceGuard { _lock_file: None });
     };
 
