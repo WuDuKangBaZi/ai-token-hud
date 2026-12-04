@@ -407,6 +407,7 @@ pub fn render_pricing_page(app: &mut TokenHudApp, ui: &mut egui::Ui, ctx: &egui:
                 price: v.clone(),
                 release_date: None,
                 from_online: false,
+                context_window: None,
             })
             .collect();
         extra_custom.sort_by(|a, b| a.id.cmp(&b.id));

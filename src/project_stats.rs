@@ -1270,6 +1270,7 @@ mod tests {
             total_cost_usd: 2.5,
             latency_ms: 1200,
             created_at: 1000,
+            cache_ttl_secs: None,
         });
 
         let mut index = SessionProjectIndex::default();
@@ -1479,6 +1480,7 @@ name: Fix startup dev server port warning
             total_cost_usd: 0.0,
             latency_ms: 2000,
             created_at: yest_ts,
+            cache_ttl_secs: None,
         };
         let rec_today = TokenRecord {
             request_id: "r-today".into(),
@@ -1494,6 +1496,7 @@ name: Fix startup dev server port warning
             total_cost_usd: 0.0,
             latency_ms: 2000,
             created_at: today_ts,
+            cache_ttl_secs: None,
         };
         collector.native_scanner.daily_archive.add_record(&rec_yest);
         collector.native_scanner.daily_archive.add_record(&rec_today);

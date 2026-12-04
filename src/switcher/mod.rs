@@ -2,6 +2,7 @@ pub mod claude;
 pub mod codebuddy;
 pub mod codex;
 pub mod gemini;
+pub mod hub;
 pub mod iflow;
 pub mod importers;
 pub mod kimi;
@@ -10,6 +11,8 @@ pub mod openclaw;
 pub mod opencode;
 pub mod presets;
 pub mod qwen;
+
+pub use hub::{ApiKeyEndpoint, ApiProtocol, ToolDeploymentOverride};
 
 use std::collections::HashMap;
 use std::fs;
@@ -137,6 +140,8 @@ pub struct ProviderProfile {
     pub source: String,
     #[serde(default)]
     pub source_id: Option<String>,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
 
     // Claude Code 专属可选模型覆盖
     #[serde(default)]
@@ -184,6 +189,7 @@ impl ProviderProfile {
             notes: String::new(),
             source: default_source(),
             source_id: None,
+            endpoint_id: None,
             claude_opus_model: String::new(),
             claude_sonnet_model: String::new(),
             claude_haiku_model: String::new(),
@@ -207,6 +213,8 @@ pub struct ProviderStore {
     pub profiles: Vec<ProviderProfile>,
     #[serde(default)]
     pub active_ids: HashMap<String, String>,
+    #[serde(default)]
+    pub endpoints: Vec<ApiKeyEndpoint>,
 }
 
 impl ProviderStore {
@@ -258,9 +266,20 @@ impl ProviderStore {
     }
 
     pub fn delete(&mut self, id: &str) -> bool {
+        let linked = self
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.endpoint_id.clone().map(|ep_id| (p.tool, ep_id)));
         let before = self.profiles.len();
         self.profiles.retain(|p| p.id != id);
         self.active_ids.retain(|_, v| v != id);
+        if let Some((tool, ep_id)) = linked
+            && let Some(ep) = self.endpoints.iter_mut().find(|e| e.id == ep_id)
+        {
+            ep.target_tools.retain(|t| *t != tool);
+            ep.tool_overrides.remove(tool.id());
+        }
         self.profiles.len() != before
     }
 

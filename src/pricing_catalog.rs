@@ -18,6 +18,8 @@ pub struct CatalogModel {
     pub release_date: Option<String>,
     #[serde(default)]
     pub from_online: bool,
+    #[serde(default)]
+    pub context_window: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +44,8 @@ pub struct CatalogStore {
     pub merged_list: Vec<CatalogModel>,
     pub fuzzy_list: Vec<(String, ModelPrice)>,
     pub exact_map: HashMap<String, ModelPrice>,
+    pub exact_context_map: HashMap<String, i64>,
+    pub fuzzy_context_list: Vec<(String, i64)>,
     pub meta: CatalogMeta,
 }
 
@@ -263,6 +267,7 @@ impl CatalogStore {
                 price,
                 release_date: builtin_release_date(id).map(str::to_string),
                 from_online: false,
+                context_window: Some(builtin_context_window(id)),
             })
             .collect();
 
@@ -283,6 +288,9 @@ impl CatalogStore {
                     merged_list[idx].price = m.price.clone();
                     if let Some(rd) = clean_release_date(m.release_date.as_deref()) {
                         merged_list[idx].release_date = Some(rd.to_string());
+                    }
+                    if let Some(cw) = m.context_window.filter(|&w| w > 0) {
+                        merged_list[idx].context_window = Some(cw);
                     }
                     merged_list[idx].from_online = true;
                 } else {
@@ -345,6 +353,35 @@ impl CatalogStore {
             .collect();
         fuzzy_list.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
+        let mut exact_context_map: HashMap<String, i64> =
+            HashMap::with_capacity(merged_list.len() * 2);
+        for m in &merged_list {
+            if let Some(cw) = m.context_window.filter(|&w| w > 0) {
+                let norm = normalize_model_id(&m.id);
+                exact_context_map.entry(norm.clone()).or_insert(cw);
+                for v in dot_dash_variants(&norm) {
+                    exact_context_map.entry(v).or_insert(cw);
+                }
+            }
+        }
+        for (alias, canonical) in HudConfig::official_aliases() {
+            let canon_norm = normalize_model_id(canonical);
+            if let Some(cw) = exact_context_map.get(&canon_norm).copied() {
+                exact_context_map
+                    .entry(normalize_model_id(alias))
+                    .or_insert(cw);
+            }
+        }
+        let mut fuzzy_context_list: Vec<(String, i64)> = merged_list
+            .iter()
+            .filter_map(|m| {
+                m.context_window
+                    .filter(|&w| w > 0)
+                    .map(|cw| (normalize_model_id(&m.id), cw))
+            })
+            .collect();
+        fuzzy_context_list.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+
         let meta = CatalogMeta {
             source,
             updated_at,
@@ -357,6 +394,8 @@ impl CatalogStore {
             merged_list,
             fuzzy_list,
             exact_map,
+            exact_context_map,
+            fuzzy_context_list,
             meta,
         }
     }
@@ -389,6 +428,72 @@ impl CatalogStore {
         }
         None
     }
+
+    pub fn context_window_lookup(&self, model: &str) -> Option<i64> {
+        let clean = normalize_model_id(model);
+        if let Some(&cw) = self.exact_context_map.get(&clean) {
+            return Some(cw);
+        }
+        let sub = clean.rsplit('/').next().unwrap_or(&clean);
+        if sub != clean
+            && let Some(&cw) = self.exact_context_map.get(sub)
+        {
+            return Some(cw);
+        }
+        let stripped = crate::stats::StatsEngine::strip_effort_suffixes(sub);
+        if stripped != sub
+            && let Some(&cw) = self.exact_context_map.get(&stripped)
+        {
+            return Some(cw);
+        }
+        for (id, cw) in &self.fuzzy_context_list {
+            if stripped.contains(id.as_str()) || id.contains(stripped.as_str()) {
+                return Some(*cw);
+            }
+        }
+        None
+    }
+}
+
+/// 内置常见模型上下文窗口大小（Tokens），用于离线/自定义模型兜底
+pub fn builtin_context_window(model: &str) -> i64 {
+    let norm = normalize_model_id(model);
+    let sub = norm.rsplit('/').next().unwrap_or(&norm);
+    let clean = crate::stats::StatsEngine::strip_effort_suffixes(sub);
+
+    if clean.contains("1m")
+        || clean.starts_with("gemini-1.5")
+        || clean.starts_with("gemini-2")
+        || clean.starts_with("gemini-3")
+        || clean.starts_with("gemini-4")
+        || clean.starts_with("gpt-4.1")
+    {
+        1_000_000
+    } else if clean.starts_with("gpt-5.4") || clean.starts_with("gpt-5.3-codex") {
+        272_000
+    } else if clean.starts_with("qwen3") || clean.starts_with("kimi") {
+        256_000
+    } else if clean.starts_with("gpt-4o")
+        || clean.starts_with("gpt-4-turbo")
+        || clean.starts_with("deepseek")
+    {
+        128_000
+    } else {
+        200_000
+    }
+}
+
+pub fn model_context_window(model: &str) -> i64 {
+    global_store()
+        .read()
+        .ok()
+        .and_then(|s| s.context_window_lookup(model))
+        .filter(|&w| w > 0)
+        .unwrap_or_else(|| builtin_context_window(model))
+}
+
+pub fn is_expensive_model(price: &ModelPrice) -> bool {
+    price.input >= 10.0 || price.output >= 30.0
 }
 
 pub fn cache_path() -> PathBuf {
@@ -537,6 +642,14 @@ struct ModelsDevModel {
     release_date: Option<String>,
     #[serde(default)]
     cost: Option<ModelsDevCost>,
+    #[serde(default)]
+    limit: Option<ModelsDevLimit>,
+}
+
+#[derive(Deserialize)]
+struct ModelsDevLimit {
+    #[serde(default)]
+    context: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -607,6 +720,11 @@ pub fn parse_models_dev_json(
                 m.name.trim().to_string()
             };
 
+            let context_window = m
+                .limit
+                .and_then(|l| l.context)
+                .filter(|&w| w > 0);
+
             models.push(CatalogModel {
                 id: norm,
                 provider: provider_label.to_string(),
@@ -619,6 +737,7 @@ pub fn parse_models_dev_json(
                 },
                 release_date: m.release_date,
                 from_online: true,
+                context_window,
             });
         }
     }
@@ -671,6 +790,8 @@ struct OpenRouterModel {
     name: String,
     #[serde(default)]
     pricing: Option<OpenRouterPricing>,
+    #[serde(default)]
+    context_length: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -765,6 +886,7 @@ pub fn parse_openrouter_json(
             },
             release_date: None,
             from_online: true,
+            context_window: item.context_length.filter(|&w| w > 0),
         });
     }
 
@@ -945,6 +1067,7 @@ mod tests {
                     },
                     release_date: Some("2026-11-09".into()),
                     from_online: true,
+                    context_window: Some(200_000),
                 },
                 // 全新在线模型
                 CatalogModel {
@@ -959,6 +1082,7 @@ mod tests {
                     },
                     release_date: Some("2026-11-24".into()),
                     from_online: true,
+                    context_window: Some(1_000_000),
                 },
             ],
         };
@@ -992,6 +1116,10 @@ mod tests {
         );
         let u = crate::config::Usage { input: 1_000_000, output: 1_000_000, cache_read: 0, cache_write: 0 };
         assert!((cfg.effective_cost("claude-fable-5-2", 0.0, u) - 3.0).abs() < 1e-9);
+        assert_eq!(store.context_window_lookup("google/gemini-9-quantum"), Some(1_000_000));
+        assert_eq!(builtin_context_window("claude-opus-4-6"), 200_000);
+        assert_eq!(builtin_context_window("gpt-5.4"), 272_000);
+        assert_eq!(builtin_context_window("gemini-2.5-pro"), 1_000_000);
     }
 
     #[test]
@@ -1023,6 +1151,7 @@ mod tests {
                     },
                     release_date: Some("2026-11-24".into()),
                     from_online: true,
+                    context_window: None,
                 },
                 CatalogModel {
                     id: "undated-online-model".into(),
@@ -1036,6 +1165,7 @@ mod tests {
                     },
                     release_date: None,
                     from_online: true,
+                    context_window: None,
                 },
             ],
         };

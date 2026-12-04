@@ -78,6 +78,22 @@ fn default_total_scope() -> String {
     "all".to_string()
 }
 
+fn default_context_warn_pct() -> f32 {
+    60.0
+}
+
+fn default_context_danger_pct() -> f32 {
+    80.0
+}
+
+fn default_cache_cliff_min_loss_usd() -> f64 {
+    0.10
+}
+
+fn default_burst_cooldown_mins() -> i64 {
+    15
+}
+
 /// 为浮点数整数部分添加千分位逗号 (例如 41995.42 -> "41,995.42")
 pub fn format_number_commas(val: f64, decimals: usize) -> String {
     let sign = if val < 0.0 { "-" } else { "" };
@@ -187,6 +203,33 @@ pub struct HudConfig {
     /// 上次自动/手动检查更新的 Unix 秒级时间戳
     #[serde(default)]
     pub last_update_check_ts: Option<i64>,
+    /// 启用会话健康监控与 HUD 实时预警（上下文膨胀、缓存倒计时/断层、高频烧钱）
+    #[serde(default = "default_true")]
+    pub session_health_enabled: bool,
+    /// 启用 Prompt Cache 到期倒计时提醒（仅 Claude / 自适应支持 TTL 的链路）
+    #[serde(default = "default_true")]
+    pub cache_countdown_enabled: bool,
+    /// 上下文膨胀弱预警阈值（占模型窗口百分比，默认 60%）
+    #[serde(default = "default_context_warn_pct")]
+    pub context_warn_pct: f32,
+    /// 上下文膨胀高危预警阈值（占模型窗口百分比，默认 80%）
+    #[serde(default = "default_context_danger_pct")]
+    pub context_danger_pct: f32,
+    /// 缓存断层 / 倒计时触发提醒的最低重算损失金额（美元，默认 0.10）
+    #[serde(default = "default_cache_cliff_min_loss_usd")]
+    pub cache_cliff_min_loss_usd: f64,
+    /// 启用 5 分钟窗口高频烧钱 Burst 预警
+    #[serde(default = "default_true")]
+    pub burst_alert_enabled: bool,
+    /// 同会话 Burst 预警冷却时间（分钟，默认 15）
+    #[serde(default = "default_burst_cooldown_mins")]
+    pub burst_cooldown_mins: i64,
+    /// HUD 横条常驻显示最新活跃会话上下文占比 (默认开启)
+    #[serde(default = "default_true")]
+    pub show_hud_context: bool,
+    /// HUD 横条常驻显示近期每小时烧钱速率 (默认开启)
+    #[serde(default = "default_true")]
+    pub show_hud_burn_rate: bool,
     pub visible_tools: HashMap<String, bool>,
     pub custom_pricing: HashMap<String, ModelPrice>,
 }
@@ -230,6 +273,15 @@ impl Default for HudConfig {
             auto_check_update: true,
             skipped_update_version: None,
             last_update_check_ts: None,
+            session_health_enabled: true,
+            cache_countdown_enabled: true,
+            context_warn_pct: default_context_warn_pct(),
+            context_danger_pct: default_context_danger_pct(),
+            cache_cliff_min_loss_usd: default_cache_cliff_min_loss_usd(),
+            burst_alert_enabled: true,
+            burst_cooldown_mins: default_burst_cooldown_mins(),
+            show_hud_context: true,
+            show_hud_burn_rate: true,
             visible_tools,
             custom_pricing: HashMap::new(),
         }

@@ -1032,6 +1032,7 @@ mod tests {
             total_cost_usd: 0.0,
             latency_ms: 1500,
             created_at: yest_ts,
+            cache_ttl_secs: None,
         };
         let rec_today = crate::collector::TokenRecord {
             request_id: "r-today".into(),
@@ -1047,6 +1048,7 @@ mod tests {
             total_cost_usd: 0.0,
             latency_ms: 1500,
             created_at: today_ts,
+            cache_ttl_secs: None,
         };
         collector.native_scanner.daily_archive.add_record(&rec_yest);
         collector.native_scanner.daily_archive.add_record(&rec_today);

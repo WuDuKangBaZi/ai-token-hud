@@ -8,6 +8,7 @@ mod detector;
 mod collector;
 mod history_cache;
 mod stats;
+mod session_health;
 mod watcher;
 mod cache_db;
 mod native_scanner;

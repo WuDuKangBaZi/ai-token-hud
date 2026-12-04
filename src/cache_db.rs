@@ -184,6 +184,7 @@ impl NativeCacheDb {
                     total_cost_usd: row.get(10)?,
                     latency_ms: row.get(11)?,
                     created_at: row.get(12)?,
+                    cache_ttl_secs: None,
                 })
             })?;
             for rec in rows.flatten() {
@@ -655,6 +656,7 @@ mod tests {
             total_cost_usd: 0.05,
             latency_ms: 800,
             created_at: ts,
+            cache_ttl_secs: None,
         }
     }
 

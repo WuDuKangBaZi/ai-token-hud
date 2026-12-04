@@ -1321,6 +1321,7 @@ mod tests {
                 total_cost_usd: 0.0,
                 latency_ms: 1000,
                 created_at: ts,
+                cache_ttl_secs: None,
             }
         };
 
@@ -1477,6 +1478,7 @@ mod tests {
             total_cost_usd: 1.2,
             latency_ms: 1000,
             created_at: 1000,
+            cache_ttl_secs: None,
         });
         collector.records.push(crate::collector::TokenRecord {
             request_id: "r2".into(),
@@ -1492,6 +1494,7 @@ mod tests {
             total_cost_usd: 0.8,
             latency_ms: 1000,
             created_at: 1001,
+            cache_ttl_secs: None,
         });
 
         let today_tools = StatsEngine::get_today_by_tool_tree(&collector, &cfg);

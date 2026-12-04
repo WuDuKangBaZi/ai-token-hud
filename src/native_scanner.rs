@@ -695,6 +695,7 @@ impl NativeScanner {
             req_start_ms: i64,
             end_ts_ms: i64,
             offset: u64,
+            cache_ttl_secs: Option<i64>,
         }
 
         let mut pending: Vec<ClaudePending> = Vec::new();
@@ -746,6 +747,17 @@ impl NativeScanner {
                             let out = u.get("output_tokens").and_then(|n| n.as_i64()).unwrap_or(0);
                             let cr = u.get("cache_read_input_tokens").and_then(|n| n.as_i64()).unwrap_or(0);
                             let cw = u.get("cache_creation_input_tokens").and_then(|n| n.as_i64()).unwrap_or(0);
+                            let cache_ttl_secs = u.get("cache_creation").and_then(|cc| {
+                                let t1h = cc.get("ephemeral_1h_input_tokens").and_then(|n| n.as_i64()).unwrap_or(0);
+                                let t5m = cc.get("ephemeral_5m_input_tokens").and_then(|n| n.as_i64()).unwrap_or(0);
+                                if t1h > 0 {
+                                    Some(3600)
+                                } else if t5m > 0 {
+                                    Some(300)
+                                } else {
+                                    None
+                                }
+                            });
                             if inp + out + cr + cw > 0 {
                                 let end_ts_ms = ts_opt.unwrap_or((mtime_sec as i64) * 1000);
                                 let sid = v
@@ -768,6 +780,9 @@ impl NativeScanner {
                                         existing.end_ts_ms = end_ts_ms;
                                         existing.offset = current_offset;
                                         existing.sid = sid;
+                                        if cache_ttl_secs.is_some() {
+                                            existing.cache_ttl_secs = cache_ttl_secs;
+                                        }
                                         line.clear();
                                         continue;
                                     }
@@ -785,6 +800,7 @@ impl NativeScanner {
                                     req_start_ms: request_start_ms,
                                     end_ts_ms,
                                     offset: current_offset,
+                                    cache_ttl_secs,
                                 });
                             }
                         }
@@ -823,6 +839,7 @@ impl NativeScanner {
                     total_cost_usd: cost,
                     latency_ms,
                     created_at: ts,
+                    cache_ttl_secs: item.cache_ttl_secs,
                 },
                 today_start,
                 records,
@@ -1017,6 +1034,7 @@ impl NativeScanner {
                     total_cost_usd: cost,
                     latency_ms,
                     created_at: ts,
+                    cache_ttl_secs: None,
                 },
                 today_start,
                 records,
@@ -1278,6 +1296,7 @@ impl NativeScanner {
                                 total_cost_usd: cost,
                                 latency_ms,
                                 created_at: ts,
+                                cache_ttl_secs: None,
                             },
                             today_start,
                             records,
@@ -1475,6 +1494,7 @@ impl NativeScanner {
                                         total_cost_usd: cost,
                                         latency_ms,
                                         created_at: ts,
+                                        cache_ttl_secs: None,
                                     },
                                     today_start,
                                     records,
@@ -1827,6 +1847,7 @@ mod tests {
             total_cost_usd: 0.0,
             latency_ms: 0,
             created_at: 100,
+            cache_ttl_secs: None,
         });
 
         let mut new_state = NativeScanState {
@@ -1941,6 +1962,7 @@ mod tests {
             total_cost_usd: 0.0,
             latency_ms: 1000,
             created_at: ts,
+            cache_ttl_secs: None,
         };
 
         scanner.push_record_or_archive(
@@ -1959,5 +1981,36 @@ mod tests {
         );
         assert!(scanner.take_historical_archive_dirty());
         assert!(!scanner.take_historical_archive_dirty());
+    }
+
+    #[test]
+    fn test_claude_cache_creation_ttl_parsing() {
+        let dir = std::env::temp_dir().join(format!("ai_token_hud_ttl_parse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = HudConfig::default();
+        let mut scanner = NativeScanner::new_ephemeral();
+        let mut recs = Vec::new();
+        let mut c_dirty = false;
+        let mut a_dirty = false;
+
+        let path = dir.join("sess-ttl.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                r#"{"type":"user","timestamp":"2026-12-01T10:00:00Z"}"#, "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-01T10:00:02Z","sessionId":"s-ttl","message":{"id":"m5","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":5000,"cache_creation":{"ephemeral_5m_input_tokens":5000,"ephemeral_1h_input_tokens":0}}}}"#, "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-01T10:01:02Z","sessionId":"s-ttl","message":{"id":"m1h","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":8000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":8000}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+
+        scanner.scan_single_claude_file(&path, &cfg, 0, &mut recs, &mut c_dirty, &mut a_dirty);
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].cache_ttl_secs, Some(300));
+        assert_eq!(recs[1].cache_ttl_secs, Some(3600));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -24,6 +24,9 @@ pub struct TokenRecord {
     pub total_cost_usd: f64,
     pub latency_ms: i64,
     pub created_at: i64,
+    /// 仅内存态使用的缓存 TTL（秒），不入库以保持 SQLite 表结构零迁移
+    #[serde(skip)]
+    pub cache_ttl_secs: Option<i64>,
 }
 
 pub struct TokenCollector {
@@ -64,6 +67,22 @@ impl TokenRecord {
             cache_read: self.cache_read_tokens,
             cache_write: self.cache_creation_tokens,
         }
+    }
+
+    pub fn is_subagent(&self) -> bool {
+        self.request_id.starts_with("claude_agent-")
+    }
+
+    /// 返回缓存链所属的代理标识（主链固定为 `"main"`，子代理按 `agent-<id>` 隔离）
+    pub fn agent_chain_id(&self) -> String {
+        if let Some(rest) = self.request_id.strip_prefix("claude_")
+            && rest.starts_with("agent-")
+            && let Some((agent_id, _)) = rest.split_once('_')
+            && !agent_id.is_empty()
+        {
+            return agent_id.to_string();
+        }
+        "main".to_string()
     }
 }
 
@@ -254,6 +273,7 @@ impl TokenCollector {
                             total_cost_usd: cost,
                             latency_ms: row.get(8).unwrap_or(0),
                             created_at: row.get(9).unwrap_or(0),
+                            cache_ttl_secs: None,
                         },
                     ))
                 }) {
@@ -376,6 +396,7 @@ mod tests {
             total_cost_usd: 0.0,
             latency_ms: 10_000, // 100 T/s
             created_at: ts_base + 2000,
+            cache_ttl_secs: None,
         });
         collector.native_scanner.today_cache.records.push(TokenRecord {
             request_id: "old".into(),
@@ -391,6 +412,7 @@ mod tests {
             total_cost_usd: 0.0,
             latency_ms: 10_000, // 20 T/s
             created_at: ts_base + 1000,
+            cache_ttl_secs: None,
         });
         collector.native_scanner.today_cache.records.push(TokenRecord {
             request_id: "newest-zero-lat".into(),
@@ -406,6 +428,7 @@ mod tests {
             total_cost_usd: 0.0,
             latency_ms: 0, // zero latency should be skipped for speed
             created_at: ts_base + 3000,
+            cache_ttl_secs: None,
         });
 
         let _ = collector.sync_native(&cfg);

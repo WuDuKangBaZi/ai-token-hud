@@ -35,7 +35,7 @@ pub enum RangeSortCol {
 }
 
 pub use crate::app_async::FullRescanResult;
-pub use crate::app_switcher::SwitcherEditorState;
+pub use crate::app_switcher::{EndpointEditorState, ModelsFetchTarget, SwitcherEditorState};
 
 pub struct TokenHudApp {
     pub config: HudConfig,
@@ -88,6 +88,9 @@ pub struct TokenHudApp {
     pub cached_model_period_costs: Vec<ModelPeriodCost>,
     pub cached_cache_rate: Option<f64>,
     pub cached_unpriced_models: Vec<String>,
+    pub session_health: crate::session_health::SessionHealthSnapshot,
+    pub recent_7d_avg_day_start: i64,
+    pub recent_7d_avg_usd: Option<f64>,
 
     // 消耗全景下钻按时间区间筛选缓存
     pub breakdown_preset: RangePreset,
@@ -148,6 +151,7 @@ pub struct TokenHudApp {
 
     // 本地渠道切换器状态
     pub provider_store: ProviderStore,
+    pub switcher_hub_mode: bool,
     pub switcher_selected_tool: SwitchTool,
     pub switcher_status: Option<(bool, String)>,
     pub switcher_live_cache: HashMap<String, LiveConfigSnapshot>,
@@ -156,9 +160,12 @@ pub struct TokenHudApp {
     pub switcher_probing_ids: HashSet<String>,
     pub probe_tx: std::sync::mpsc::Sender<(String, Result<(u16, u64), String>)>,
     pub probe_rx: std::sync::mpsc::Receiver<(String, Result<(u16, u64), String>)>,
-    pub models_fetch_tx: std::sync::mpsc::Sender<Result<Vec<String>, String>>,
-    pub models_fetch_rx: std::sync::mpsc::Receiver<Result<Vec<String>, String>>,
+    pub models_fetch_tx:
+        std::sync::mpsc::Sender<(ModelsFetchTarget, Result<Vec<String>, String>)>,
+    pub models_fetch_rx:
+        std::sync::mpsc::Receiver<(ModelsFetchTarget, Result<Vec<String>, String>)>,
     pub switcher_editor: SwitcherEditorState,
+    pub endpoint_editor: EndpointEditorState,
 
     // GitHub Releases 自动更新状态与通道
     pub update_state: crate::updater::UpdateState,
@@ -332,6 +339,9 @@ impl TokenHudApp {
             cached_model_period_costs: Vec::new(),
             cached_cache_rate: None,
             cached_unpriced_models: Vec::new(),
+            session_health: crate::session_health::SessionHealthSnapshot::default(),
+            recent_7d_avg_day_start: -1,
+            recent_7d_avg_usd: None,
             breakdown_preset: RangePreset::All,
             breakdown_custom_start: None,
             breakdown_custom_end: None,
@@ -379,6 +389,7 @@ impl TokenHudApp {
             autostart_enabled: crate::autostart::is_enabled(),
             autostart_error: None,
             provider_store,
+            switcher_hub_mode: true,
             switcher_selected_tool,
             switcher_status: None,
             switcher_live_cache: HashMap::new(),
@@ -390,6 +401,7 @@ impl TokenHudApp {
             models_fetch_tx,
             models_fetch_rx,
             switcher_editor: SwitcherEditorState::default(),
+            endpoint_editor: EndpointEditorState::default(),
             update_state: crate::updater::UpdateState::Idle,
             update_tx,
             update_rx,
@@ -816,6 +828,13 @@ impl TokenHudApp {
         self.cached_today_cache_saved_usd = saved_usd;
         self.cached_unpriced_models = unpriced.into_iter().collect();
 
+        let recent_7d_avg = self.compute_recent_7d_daily_avg_usd();
+        self.session_health = crate::session_health::SessionHealthSnapshot::build(
+            &self.collector.records,
+            &self.config,
+            recent_7d_avg,
+        );
+
         self.update_tray_tooltip();
         if self.show_settings_window && self.settings_tab == 1 {
             self.refresh_breakdown();
@@ -823,6 +842,61 @@ impl TokenHudApp {
         if self.show_settings_window && self.settings_tab == 5 {
             self.refresh_project_attribution();
         }
+    }
+
+    /// 获取近 7 个历史日（不含今日）的日均有效费用，供 Burst 混合基线使用
+    pub fn compute_recent_7d_daily_avg_usd(&mut self) -> Option<f64> {
+        let today_start = self.collector.today_start;
+        if self.recent_7d_avg_day_start == today_start && self.recent_7d_avg_usd.is_some() {
+            return self.recent_7d_avg_usd;
+        }
+
+        let now = chrono::Local::now().date_naive();
+        let today_str = now.format("%Y-%m-%d").to_string();
+        let start_date = now - chrono::Duration::days(7);
+        let start_str = start_date.format("%Y-%m-%d").to_string();
+
+        let mut day_totals: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        for entry in self.collector.native_scanner.daily_archive.entries.values() {
+            if entry.date >= start_str
+                && entry.date < today_str
+                && (self.config.view_mode == "cost" || self.config.is_tool_visible(&entry.app_type))
+            {
+                let u = crate::config::Usage {
+                    input: entry.input_tokens,
+                    output: entry.output_tokens,
+                    cache_read: entry.cache_read_tokens,
+                    cache_write: entry.cache_creation_tokens,
+                };
+                *day_totals.entry(entry.date.clone()).or_insert(0.0) +=
+                    self.config.effective_cost(&entry.model, 0.0, u);
+            }
+        }
+
+        let mut active_days: Vec<f64> = day_totals.into_values().filter(|v| *v > 0.0).collect();
+        if active_days.is_empty() && !cfg!(test) && self.recent_7d_avg_day_start != today_start {
+            let summary = crate::range_stats::RangeStatsCalculator::query_range_summary(
+                &self.collector,
+                &self.config,
+                crate::range_stats::RangePreset::Week7Days,
+                None,
+                None,
+            );
+            let hist_only = (summary.total_cost_usd - self.cached_today_usd).max(0.0);
+            if hist_only > 0.0 {
+                active_days.push(hist_only / 7.0);
+            }
+        }
+
+        let computed = if active_days.is_empty() {
+            None
+        } else {
+            Some(active_days.iter().sum::<f64>() / active_days.len() as f64)
+        };
+        self.recent_7d_avg_day_start = today_start;
+        self.recent_7d_avg_usd = computed;
+        computed
     }
 
     pub fn range_table_tsv(&self) -> String {
@@ -1074,10 +1148,17 @@ impl TokenHudApp {
             ctx.request_repaint();
         }
 
+        let health_eval = self
+            .session_health
+            .evaluate_hud_alerts(chrono::Local::now().timestamp(), &self.config);
         if (self.cost_dropdown_open && !self.flyout_pinned) || self.show_context_menu {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_secs(10));
+            let wake = health_eval
+                .next_repaint_after
+                .map(|d| d.min(std::time::Duration::from_secs(10)))
+                .unwrap_or_else(|| std::time::Duration::from_secs(10));
+            ctx.request_repaint_after(wake);
         }
 
         // 7. 渲染 HUD 横条、三合一弹出面板、右键快捷菜单与独立工作台窗口
@@ -1144,13 +1225,44 @@ mod tests {
                             snap_claude.summary = "Smoke Live".to_string();
                             app.switcher_live_cache
                                 .insert("claude".to_string(), snap_claude);
-                            let snap_qwen = crate::switcher::LiveConfigSnapshot::empty(
-                                crate::switcher::SwitchTool::Qwen,
+                            let snap_codex = crate::switcher::LiveConfigSnapshot::empty(
+                                crate::switcher::SwitchTool::Codex,
                                 true,
                                 Vec::new(),
                             );
                             app.switcher_live_cache
-                                .insert("qwen".to_string(), snap_qwen);
+                                .insert("codex".to_string(), snap_codex);
+                            let snap_oc = crate::switcher::LiveConfigSnapshot::empty(
+                                crate::switcher::SwitchTool::OpenCode,
+                                true,
+                                Vec::new(),
+                            );
+                            app.switcher_live_cache
+                                .insert("opencode".to_string(), snap_oc);
+
+                            let mut ep = crate::switcher::ApiKeyEndpoint::new(
+                                "Smoke Shared",
+                                crate::switcher::ApiProtocol::OpenAi,
+                            );
+                            ep.base_url = "https://shared.example.com/v1".to_string();
+                            ep.api_key = "sk-shared-smoke".to_string();
+                            ep.default_model = "gpt-5.4".to_string();
+                            ep.target_tools = vec![
+                                crate::switcher::SwitchTool::Codex,
+                                crate::switcher::SwitchTool::OpenCode,
+                            ];
+                            app.provider_store.sync_endpoint(ep.clone());
+                            app.open_endpoint_editor_edit(&ep, Some(crate::switcher::SwitchTool::Codex));
+                            app.endpoint_editor.show_overrides = true;
+                            app.endpoint_editor.fetched_models = vec![
+                                "gpt-5.4".to_string(),
+                                "deepseek-v4".to_string(),
+                            ];
+                            let _ = ctx.run(Default::default(), |ctx| app.ui(ctx));
+
+                            app.switcher_hub_mode = false;
+                            app.switcher_selected_tool = crate::switcher::SwitchTool::Claude;
+                            app.endpoint_editor.open = false;
 
                             let mut sample = crate::switcher::ProviderProfile::new(
                                 crate::switcher::SwitchTool::Claude,
@@ -1168,6 +1280,7 @@ mod tests {
                             ];
                         } else {
                             app.switcher_editor.open = false;
+                            app.endpoint_editor.open = false;
                         }
                         let _ = ctx.run(Default::default(), |ctx| app.ui(ctx));
                     }
@@ -1201,6 +1314,56 @@ mod tests {
         app.cost_dropdown_open = false;
         let _ = ctx.run(Default::default(), |ctx| app.ui(ctx));
         app.config.click_through = false;
+
+        // 冒烟覆盖会话健康预警徽章（HUD 横条 + Flyout 今日分布/实时请求流）
+        let now_ts = chrono::Local::now().timestamp();
+        let mut h_records = Vec::new();
+        for i in 0..4 {
+            h_records.push(crate::collector::TokenRecord {
+                request_id: format!("claude_smoke_{}", i),
+                session_id: "sess-smoke-health".to_string(),
+                app_type: "claude".to_string(),
+                model: "claude-opus-4-6".to_string(),
+                reasoning_effort: String::new(),
+                input_tokens: 10_000,
+                output_tokens: 400,
+                cache_read_tokens: 120_000,
+                cache_creation_tokens: 0,
+                total_tokens: 130_400,
+                total_cost_usd: 0.25,
+                latency_ms: 2000,
+                created_at: now_ts - 220 + i * 10,
+                cache_ttl_secs: Some(300),
+            });
+        }
+        h_records.push(crate::collector::TokenRecord {
+            request_id: "claude_smoke_cliff".to_string(),
+            session_id: "sess-smoke-health".to_string(),
+            app_type: "claude".to_string(),
+            model: "claude-opus-4-6".to_string(),
+            reasoning_effort: String::new(),
+            input_tokens: 10_000,
+            output_tokens: 400,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 120_000,
+            total_tokens: 130_400,
+            total_cost_usd: 1.5,
+            latency_ms: 2000,
+            created_at: now_ts - 15,
+            cache_ttl_secs: Some(300),
+        });
+        app.collector.records = h_records;
+        app.refresh_stats();
+        app.cost_dropdown_open = true;
+        app.flyout_pinned = true;
+        for f_tab in [1usize, 2usize] {
+            app.flyout_tab = f_tab;
+            let _ = ctx.run(Default::default(), |ctx| app.ui(ctx));
+        }
+        app.cost_dropdown_open = false;
+        app.flyout_pinned = false;
+        app.collector.records.clear();
+        app.refresh_stats();
 
         // 冒烟覆盖更新提示横幅与设置卡片
         app.show_settings_window = true;

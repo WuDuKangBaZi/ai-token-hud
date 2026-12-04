@@ -367,11 +367,68 @@ fn render_today_split(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
             }
         }
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
             pill_badge(ui, &format!("{}: {}", lang.tr("缓存读取", "Cache"), StatsEngine::format_compact(cache_tok)), t.success, t);
             pill_badge(ui, &format!("{}: {}", lang.tr("常规输入", "Input"), StatsEngine::format_compact(in_tok)), t.accent, t);
             pill_badge(ui, &format!("{}: {}", lang.tr("模型输出", "Output"), StatsEngine::format_compact(out_tok)), t.cost_gold, t);
+
+            let hm = &app.session_health.metrics;
+            if hm.burn_rate_usd_per_hour >= 0.01 {
+                let rate_lbl = if lang.is_en() {
+                    format!("Burn {}/h", app.config.format_cost(hm.burn_rate_usd_per_hour))
+                } else {
+                    format!("烧钱 {}/h", app.config.format_cost(hm.burn_rate_usd_per_hour))
+                };
+                pill_badge(ui, &rate_lbl, t.warning, t).on_hover_text(if lang.is_en() {
+                    format!(
+                        "Estimated burn rate from last 30m\nBurst 5m threshold: {}",
+                        app.config.format_cost(hm.burst_threshold_usd)
+                    )
+                } else {
+                    format!(
+                        "按最近 30 分钟消耗折算的实时速率\n当前 Burst 5 分钟触发基线: {}",
+                        app.config.format_cost(hm.burst_threshold_usd)
+                    )
+                });
+            }
+            if hm.expensive_model_share_pct >= 0.5 {
+                let exp_lbl = if lang.is_en() {
+                    format!("Expensive {:.0}%", hm.expensive_model_share_pct)
+                } else {
+                    format!("贵模型 {:.0}%", hm.expensive_model_share_pct)
+                };
+                pill_badge(ui, &exp_lbl, t.purple, t).on_hover_text(if lang.is_en() {
+                    format!(
+                        "Expensive model spend today: {}",
+                        app.config.format_cost(hm.expensive_model_cost_usd)
+                    )
+                } else {
+                    format!(
+                        "今日高单价模型累计花费: {}",
+                        app.config.format_cost(hm.expensive_model_cost_usd)
+                    )
+                });
+            }
+            if hm.subagent_share_pct >= 0.5 {
+                let sub_lbl = if lang.is_en() {
+                    format!("Subagents {:.0}%", hm.subagent_share_pct)
+                } else {
+                    format!("子代理 {:.0}%", hm.subagent_share_pct)
+                };
+                pill_badge(ui, &sub_lbl, t.text_secondary, t).on_hover_text(if lang.is_en() {
+                    format!(
+                        "Subagent spend today: {}",
+                        app.config.format_cost(hm.subagent_cost_usd)
+                    )
+                } else {
+                    format!(
+                        "今日子代理累计花费: {}",
+                        app.config.format_cost(hm.subagent_cost_usd)
+                    )
+                });
+            }
         });
     });
 
@@ -406,6 +463,130 @@ fn render_today_split(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
                     });
                     theme::share_bar(ui, ui.available_width(), 5.0, share, tc, t);
                     ui.add_space(4.0);
+                }
+
+                if app.config.session_health_enabled && !app.session_health.sessions.is_empty() {
+                    use crate::session_health::CliffReason;
+                    let now_ts = chrono::Local::now().timestamp();
+                    ui.add_space(4.0);
+                    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, t.divider));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(lang.tr("活跃会话健康 (上下文 / 缓存命中)", "Active Sessions Health (Context / Cache Hit)"))
+                            .size(11.0)
+                            .strong()
+                            .color(t.text_secondary),
+                    );
+                    ui.add_space(3.0);
+                    for s in app.session_health.sessions.iter().take(6) {
+                        let tc = theme::tool_color(&s.app_type);
+                        let tname = theme::tool_short_name(&s.app_type, &s.app_type);
+                        let sm = StatsEngine::short_model_name(&s.model);
+                        let ctx_col = if s.context_pct >= app.config.context_danger_pct {
+                            t.danger
+                        } else if s.context_pct >= app.config.context_warn_pct {
+                            t.warning
+                        } else {
+                            t.accent
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            pill_badge(ui, tname, tc, t);
+                            ui.label(RichText::new(sm).size(10.8).strong().color(t.text_primary));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}/{} ({:.0}%)",
+                                    StatsEngine::format_compact(s.latest_context_tokens),
+                                    StatsEngine::format_compact(s.effective_window),
+                                    s.context_pct
+                                ))
+                                .font(theme::mono(10.3))
+                                .color(ctx_col),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {:.0}%",
+                                    lang.tr("命中", "Hit"),
+                                    s.latest_hit_rate_pct
+                                ))
+                                .font(theme::mono(10.3))
+                                .color(if s.latest_hit_rate_pct >= 60.0 { t.success } else { t.text_muted }),
+                            )
+                            .on_hover_text(if lang.is_en() {
+                                format!(
+                                    "Session avg hit: {:.1}% · {} reqs · Total {}",
+                                    s.avg_hit_rate_pct,
+                                    s.req_count,
+                                    app.config.format_cost(s.session_cost_usd)
+                                )
+                            } else {
+                                format!(
+                                    "会话平均命中率: {:.1}% · {} 次请求 · 会话总花费 {}",
+                                    s.avg_hit_rate_pct,
+                                    s.req_count,
+                                    app.config.format_cost(s.session_cost_usd)
+                                )
+                            });
+                            if s.subagent_cost_usd > 0.001 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}: {}",
+                                        lang.tr("子代理", "Sub"),
+                                        app.config.format_cost(s.subagent_cost_usd)
+                                    ))
+                                    .font(theme::mono(10.0))
+                                    .color(t.text_dim),
+                                );
+                            }
+                            if let Some((cost_5m, reqs_5m, _, ts)) = s.last_burst
+                                && now_ts - ts <= 180
+                            {
+                                pill_badge(
+                                    ui,
+                                    &format!("BURST {}x {}", reqs_5m, app.config.format_cost(cost_5m)),
+                                    t.danger,
+                                    t,
+                                );
+                            } else if let Some(cd) = &s.countdown
+                                && cd.expires_at > now_ts
+                                && cd.expires_at - now_ts <= cd.window_secs
+                            {
+                                let rem = cd.expires_at - now_ts;
+                                pill_badge(
+                                    ui,
+                                    &format!("CACHE {}:{:02}", rem / 60, rem % 60),
+                                    if rem <= 30 { t.warning } else { t.accent },
+                                    t,
+                                );
+                            }
+                            if let Some((loss, reason, _)) = s.last_cliff {
+                                let r_txt = match (reason, lang.is_en()) {
+                                    (CliffReason::IdleOverTtl { idle_secs, ttl_secs }, true) => {
+                                        format!("Cliff -{} ({}s>{}s)", app.config.format_cost(loss), idle_secs, ttl_secs)
+                                    }
+                                    (CliffReason::IdleOverTtl { idle_secs, ttl_secs }, false) => {
+                                        format!("断层 -{} ({}s>{}s)", app.config.format_cost(loss), idle_secs, ttl_secs)
+                                    }
+                                    (CliffReason::Unknown, true) => {
+                                        format!("Cliff -{}", app.config.format_cost(loss))
+                                    }
+                                    (CliffReason::Unknown, false) => {
+                                        format!("断层 -{}", app.config.format_cost(loss))
+                                    }
+                                };
+                                pill_badge(ui, &r_txt, t.danger, t);
+                            }
+                        });
+                        theme::share_bar(
+                            ui,
+                            ui.available_width(),
+                            4.0,
+                            (s.context_pct / 100.0).clamp(0.0, 1.0),
+                            ctx_col,
+                            t,
+                        );
+                        ui.add_space(4.0);
+                    }
                 }
             }
         });
@@ -506,7 +687,7 @@ fn render_live_stream(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
                         ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
                         render_cell(ui, w_time, 19.0, RichText::new(ts_str).font(theme::mono(10.5)).color(t.text_muted), false, None);
                         render_cell(ui, w_tool, 19.0, RichText::new(tool_name).size(10.8).strong().color(tc), false, None);
-                        let tip = if lang.is_en() {
+                        let mut tip = if lang.is_en() {
                             format!(
                                 "Model: {}\nEffort: {}\nIn: {} | Out: {}\nCache Write: {} | Cache Read: {}\nTotal: {}",
                                 r.model,
@@ -529,7 +710,57 @@ fn render_live_stream(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
                                 crate::config::format_int_commas(r.total_tokens)
                             )
                         };
-                        render_cell(ui, w_model, 19.0, RichText::new(&short_m).size(10.8).strong().color(mc), false, Some(&tip));
+                        let mut model_display = short_m.clone();
+                        if let Some(tags) = app.session_health.request_tags.get(&r.request_id) {
+                            use crate::session_health::{CliffReason, RequestTag};
+                            let mut inline_markers: Vec<&str> = Vec::new();
+                            for tg in tags {
+                                match tg {
+                                    RequestTag::Subagent => {
+                                        inline_markers.push("Sub");
+                                        tip.push_str(lang.tr("\n[子代理请求]", "\n[Subagent Request]"));
+                                    }
+                                    RequestTag::ContextHigh { pct, danger } => {
+                                        inline_markers.push(if *danger { "CTX!" } else { "CTX↑" });
+                                        tip.push_str(&if lang.is_en() {
+                                            format!("\n[Context {:.1}%]", pct)
+                                        } else {
+                                            format!("\n[上下文达 {:.1}%]", pct)
+                                        });
+                                    }
+                                    RequestTag::CacheCliff { loss_usd, reason } => {
+                                        inline_markers.push("Cache↓");
+                                        let r_txt = match (reason, lang.is_en()) {
+                                            (CliffReason::IdleOverTtl { idle_secs, ttl_secs }, true) => {
+                                                format!("idle {}s > {}s TTL", idle_secs, ttl_secs)
+                                            }
+                                            (CliffReason::IdleOverTtl { idle_secs, ttl_secs }, false) => {
+                                                format!("空闲 {}s > {}s TTL", idle_secs, ttl_secs)
+                                            }
+                                            (CliffReason::Unknown, true) => "miss/prefix changed".to_string(),
+                                            (CliffReason::Unknown, false) => "前缀变化或未命中".to_string(),
+                                        };
+                                        tip.push_str(&if lang.is_en() {
+                                            format!("\n[Cache Cliff -{} ({})]", app.config.format_cost(*loss_usd), r_txt)
+                                        } else {
+                                            format!("\n[缓存断层 -{}（{}）]", app.config.format_cost(*loss_usd), r_txt)
+                                        });
+                                    }
+                                    RequestTag::ModelSwitched => {
+                                        inline_markers.push(lang.tr("切模", "Switch"));
+                                        tip.push_str(lang.tr("\n[模型切换冷启动]", "\n[Model Switched]"));
+                                    }
+                                    RequestTag::Burst => {
+                                        inline_markers.push("Burst");
+                                        tip.push_str(lang.tr("\n[触发 5 分钟高频烧钱预警]", "\n[Burst Alert Triggered]"));
+                                    }
+                                }
+                            }
+                            if !inline_markers.is_empty() {
+                                model_display = format!("{} [{}]", short_m, inline_markers.join("·"));
+                            }
+                        }
+                        render_cell(ui, w_model, 19.0, RichText::new(&model_display).size(10.8).strong().color(mc), false, Some(&tip));
                         let eff_rt = if effort_strong {
                             RichText::new(&effort_lbl).size(10.5).strong().color(effort_col)
                         } else {

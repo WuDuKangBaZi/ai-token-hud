@@ -65,25 +65,94 @@ pub fn render_switcher_page(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.spacing_mut().item_spacing.y = 6.0;
+            let ep_count = app.provider_store.endpoints.len();
+            let hub_lbl = if lang.is_en() {
+                format!("◆ Shared Keys ({})", ep_count)
+            } else {
+                format!("◆ 共享接口 ({})", ep_count)
+            };
+            if pill_tab(ui, app.switcher_hub_mode, &hub_lbl, t).clicked() {
+                app.switcher_hub_mode = true;
+                app.switcher_editor.open = false;
+                app.switcher_editor.error = None;
+            }
             for &tool in &installed_tools {
                 let count = app.provider_store.profiles_for(tool).len();
                 let label = format!("● {} ({})", tool.display_name(), count);
-                if pill_tab(ui, app.switcher_selected_tool == tool, &label, t).clicked() {
+                if pill_tab(
+                    ui,
+                    !app.switcher_hub_mode && app.switcher_selected_tool == tool,
+                    &label,
+                    t,
+                )
+                .clicked()
+                {
+                    app.switcher_hub_mode = false;
                     app.switcher_selected_tool = tool;
                     app.switcher_editor.open = false;
                     app.switcher_editor.error = None;
+                    app.endpoint_editor.open = false;
+                    app.endpoint_editor.error = None;
                 }
             }
         });
 
         ui.add_space(8.0);
-        // 2. 操作工具栏：新增 / 导入 CC Switch / 导入 Codex++ / 捕获当前配置 / 刷新
+        // 2. 操作工具栏：共享接口模式下展示新增共享接口/合并重复渠道；单工具模式下展示新增渠道/捕获当前配置
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.spacing_mut().item_spacing.y = 6.0;
 
             let selected_tool = app.switcher_selected_tool;
-            if !installed_tools.is_empty()
+            if app.switcher_hub_mode {
+                if icons::action_button(
+                    ui,
+                    Icon::Edit,
+                    lang.tr("新增共享接口", "Add Shared Key"),
+                    t.accent,
+                    t.accent_soft,
+                    t.row_hover,
+                    t.accent,
+                    t.control_rounding,
+                )
+                .clicked()
+                {
+                    app.open_endpoint_editor_new();
+                }
+
+                let unsynced = app.provider_store.count_unsynced_standalone_profiles();
+                let sync_lbl = if unsynced > 0 {
+                    if lang.is_en() {
+                        format!("Sync Own Configs ({})", unsynced)
+                    } else {
+                        format!("从自身配置同步 ({})", unsynced)
+                    }
+                } else {
+                    lang.tr("从自身配置同步", "Sync Own Configs").to_string()
+                };
+                if icons::action_button(
+                    ui,
+                    Icon::Swap,
+                    &sync_lbl,
+                    if unsynced > 0 {
+                        t.success
+                    } else {
+                        t.text_secondary
+                    },
+                    t.input_bg,
+                    t.row_hover,
+                    t.border_subtle,
+                    t.control_rounding,
+                )
+                .on_hover_text(lang.tr(
+                    "一键同步本软件已有渠道预设及本机已安装工具的当前配置文件到共享接口（自动合并相同 URL + Key，保留激活状态）",
+                    "Sync existing saved profiles and live local CLI configs into shared endpoints (auto-merges matching URL + Key)",
+                ))
+                .clicked()
+                {
+                    app.sync_own_configs_to_endpoints();
+                }
+            } else if !installed_tools.is_empty()
                 && icons::action_button(
                     ui,
                     Icon::Edit,
@@ -137,7 +206,8 @@ pub fn render_switcher_page(
                 app.import_from_codex_plus_plus();
             }
 
-            if !installed_tools.is_empty()
+            if !app.switcher_hub_mode
+                && !installed_tools.is_empty()
                 && icons::action_button(
                     ui,
                     Icon::Copy,
@@ -192,6 +262,11 @@ pub fn render_switcher_page(
     }
 
     ui.add_space(8.0);
+
+    if app.switcher_hub_mode {
+        crate::ui::switcher_hub::render_hub_view(app, ui, root_ctx, &installed_tools, t);
+        return;
+    }
 
     if installed_tools.is_empty() {
         let none_card = theme::card_with(t).show(ui, |ui| {
@@ -344,11 +419,13 @@ pub fn render_switcher_page(
 
     let mut switch_req: Option<String> = None;
     let mut edit_req: Option<ProviderProfile> = None;
-    let mut delete_req: Option<String> = None;
+    let mut promote_req: Option<String> = None;
+    let mut delete_req: Option<(String, bool)> = None;
     let mut probe_req: Option<(String, String)> = None;
 
     for p in &profiles {
         let is_active = active_id.as_deref() == Some(p.id.as_str());
+        let is_shared = p.endpoint_id.is_some();
         let card_border = if is_active {
             Stroke::new(1.3, tool_col)
         } else {
@@ -377,13 +454,17 @@ pub fn render_switcher_page(
                         if p.is_official {
                             pill_badge(ui, lang.tr("官方直连", "OFFICIAL"), t.accent, t);
                         }
-                        let src_label = match p.source.as_str() {
-                            "cc-switch" => "CC Switch",
-                            "codex-plus-plus" => "Codex++",
-                            "live" => lang.tr("本机捕获", "Live"),
-                            _ => lang.tr("手动", "Manual"),
-                        };
-                        pill_badge(ui, src_label, t.text_muted, t);
+                        if is_shared {
+                            pill_badge(ui, lang.tr("共享接口", "Shared Key"), t.purple, t);
+                        } else {
+                            let src_label = match p.source.as_str() {
+                                "cc-switch" => "CC Switch",
+                                "codex-plus-plus" => "Codex++",
+                                "live" => lang.tr("本机捕获", "Live"),
+                                _ => lang.tr("手动", "Manual"),
+                            };
+                            pill_badge(ui, src_label, t.text_muted, t);
+                        }
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -401,7 +482,7 @@ pub fn render_switcher_page(
                         )
                         .clicked()
                         {
-                            delete_req = Some(p.id.clone());
+                            delete_req = Some((p.id.clone(), is_shared));
                         }
 
                         if icons::action_button(
@@ -417,6 +498,28 @@ pub fn render_switcher_page(
                         .clicked()
                         {
                             edit_req = Some(p.clone());
+                        }
+
+                        if !is_shared
+                            && !p.is_official
+                            && (!p.base_url.trim().is_empty() || !p.api_key.trim().is_empty())
+                            && icons::action_button(
+                                ui,
+                                Icon::Swap,
+                                lang.tr("转为共享", "Share"),
+                                t.purple,
+                                t.input_bg,
+                                t.row_hover,
+                                t.border_subtle,
+                                t.control_rounding,
+                            )
+                            .on_hover_text(lang.tr(
+                                "将此渠道升级为共享接口，方便同步部署到 Codex / OpenCode 等其他工具",
+                                "Promote to a shared endpoint to deploy across Codex, OpenCode and other tools",
+                            ))
+                            .clicked()
+                        {
+                            promote_req = Some(p.id.clone());
                         }
 
                         if !p.is_official && !p.base_url.trim().is_empty() {
@@ -550,18 +653,41 @@ pub fn render_switcher_page(
         app.switch_provider(tool, &pid);
     }
     if let Some(profile) = edit_req {
-        app.open_switcher_editor_edit(&profile);
-    }
-    if let Some(pid) = delete_req {
-        if app.provider_store.delete(&pid) {
-            let _ = app.provider_store.save();
-            app.sync_tray_menu();
-            app.switcher_status = Some((
-                true,
-                lang.tr("已删除该渠道预设（未修改本地 CLI 文件）", "Profile deleted (local CLI config untouched)")
-                    .to_string(),
-            ));
+        if let Some(ep) = profile
+            .endpoint_id
+            .as_deref()
+            .and_then(|eid| app.provider_store.find_endpoint(eid).cloned())
+        {
+            app.open_endpoint_editor_edit(&ep, Some(tool));
+        } else {
+            app.open_switcher_editor_edit(&profile);
         }
+    }
+    if let Some(pid) = promote_req {
+        app.promote_profile_to_endpoint(&pid);
+    }
+    if let Some((pid, was_shared)) = delete_req
+        && app.provider_store.delete(&pid)
+    {
+        if !cfg!(test) {
+            let _ = app.provider_store.save();
+        }
+        app.sync_tray_menu();
+        app.switcher_status = Some((
+            true,
+            if was_shared {
+                lang.tr(
+                    "已解除该工具与共享接口的绑定（未修改本地 CLI 文件）",
+                    "Unlinked this tool from the shared endpoint (local CLI config untouched)",
+                )
+            } else {
+                lang.tr(
+                    "已删除该渠道预设（未修改本地 CLI 文件）",
+                    "Profile deleted (local CLI config untouched)",
+                )
+            }
+            .to_string(),
+        ));
     }
     if let Some((pid, url)) = probe_req {
         app.trigger_provider_probe(pid, url, root_ctx);

@@ -549,6 +549,290 @@ pub fn render_hud_bar(app: &mut TokenHudApp, ui: &mut egui::Ui, ctx: &egui::Cont
                                 .on_hover_text(lang.tr("今日尚无请求", "No requests today"));
                         }
                     }
+
+                    // 5. 可选横条常驻烧钱速率 ($/h)
+                    let burn_rate = app.session_health.metrics.burn_rate_usd_per_hour;
+                    if app.config.session_health_enabled
+                        && app.config.show_hud_burn_rate
+                        && burn_rate >= 0.01
+                    {
+                        hud_metric_vdiv(ui, t, 14.0, extra_div_pad, &mut rendered_divs);
+                        let rate_col = if burn_rate >= app.session_health.metrics.burst_threshold_usd * 4.0 {
+                            t.warning
+                        } else {
+                            t.cost_gold
+                        };
+                        let rate_tip = if lang.is_en() {
+                            format!(
+                                "Estimated burn rate (last 30m): {}/h\nBurst 5m threshold: {}",
+                                app.config.format_cost(burn_rate),
+                                app.config.format_cost(app.session_health.metrics.burst_threshold_usd)
+                            )
+                        } else {
+                            format!(
+                                "最近 30 分钟实时烧钱速率: {}/h\n当前 Burst 5 分钟基线: {}",
+                                app.config.format_cost(burn_rate),
+                                app.config.format_cost(app.session_health.metrics.burst_threshold_usd)
+                            )
+                        };
+                        ui.label(
+                            RichText::new(format!("{}/h", app.config.format_cost(burn_rate)))
+                                .font(theme::mono(11.5))
+                                .strong()
+                                .color(rate_col),
+                        )
+                        .on_hover_text(rate_tip);
+                    }
+
+                    // 6. 会话健康预警徽章（带工具简称；健康状态下可显示常驻当前会话 CTX %）
+                    let now_ts = chrono::Local::now().timestamp();
+                    let health_eval = app.session_health.evaluate_hud_alerts(now_ts, &app.config);
+                    if let Some(alert) = health_eval.primary {
+                        use crate::session_health::{CliffReason, HudAlertKind};
+                        hud_metric_vdiv(ui, t, 14.0, extra_div_pad, &mut rendered_divs);
+                        let (mut badge_txt, badge_col, mut tip, target_flyout_tab) = match alert {
+                            HudAlertKind::Burst {
+                                app_type,
+                                cost_5m_usd,
+                                reqs_5m,
+                                threshold_usd,
+                                ..
+                            } => {
+                                let t_short = theme::tool_short_name(&app_type, &app_type);
+                                let txt = format!("{} · BURST", t_short);
+                                let msg = if lang.is_en() {
+                                    format!(
+                                        "{} Runaway Burst: {} requests / {} in 5 min (threshold {})",
+                                        t_short,
+                                        reqs_5m,
+                                        app.config.format_cost(cost_5m_usd),
+                                        app.config.format_cost(threshold_usd)
+                                    )
+                                } else {
+                                    format!(
+                                        "{} 高频烧钱预警：同一会话 5 分钟内 {} 次请求、消耗 {}（基线 {}）",
+                                        t_short,
+                                        reqs_5m,
+                                        app.config.format_cost(cost_5m_usd),
+                                        app.config.format_cost(threshold_usd)
+                                    )
+                                };
+                                (txt, t.danger, msg, 2usize)
+                            }
+                            HudAlertKind::CacheCountdown {
+                                app_type,
+                                model,
+                                remaining_secs,
+                                ttl_secs,
+                                potential_loss_usd,
+                                ..
+                            } => {
+                                let t_short = theme::tool_short_name(&app_type, &app_type);
+                                let mins = remaining_secs / 60;
+                                let secs = remaining_secs % 60;
+                                let txt = format!("{} · CACHE {}:{:02}", t_short, mins, secs);
+                                let col = if remaining_secs <= 30 { t.warning } else { t.accent };
+                                let msg = if lang.is_en() {
+                                    format!(
+                                        "{} Cache TTL Countdown ({}): expires in {}:{:02} (TTL {}m)\nNext miss will cost ~{} extra",
+                                        t_short,
+                                        StatsEngine::short_model_name(&model),
+                                        mins,
+                                        secs,
+                                        ttl_secs / 60,
+                                        app.config.format_cost(potential_loss_usd)
+                                    )
+                                } else {
+                                    format!(
+                                        "{} 热缓存即将过期（{}）：剩余 {}:{:02}（TTL {} 分钟）\n过期后重算预计多花约 {}",
+                                        t_short,
+                                        StatsEngine::short_model_name(&model),
+                                        mins,
+                                        secs,
+                                        ttl_secs / 60,
+                                        app.config.format_cost(potential_loss_usd)
+                                    )
+                                };
+                                (txt, col, msg, 1usize)
+                            }
+                            HudAlertKind::ContextDanger {
+                                app_type,
+                                model,
+                                pct,
+                                context_tokens,
+                                window_tokens,
+                                ..
+                            } => {
+                                let t_short = theme::tool_short_name(&app_type, &app_type);
+                                let txt = format!("{} · CTX {:.0}%", t_short, pct);
+                                let msg = if lang.is_en() {
+                                    format!(
+                                        "{} High Context ({}): {} / {} ({:.1}%)\nConsider running /compact or starting a new session",
+                                        t_short,
+                                        StatsEngine::short_model_name(&model),
+                                        StatsEngine::format_compact(context_tokens),
+                                        StatsEngine::format_compact(window_tokens),
+                                        pct
+                                    )
+                                } else {
+                                    format!(
+                                        "{} 上下文高危（{}）：{} / {}（{:.1}%）\n建议执行 /compact 压缩或新开会话",
+                                        t_short,
+                                        StatsEngine::short_model_name(&model),
+                                        StatsEngine::format_compact(context_tokens),
+                                        StatsEngine::format_compact(window_tokens),
+                                        pct
+                                    )
+                                };
+                                (txt, t.danger, msg, 1usize)
+                            }
+                            HudAlertKind::CacheCliff {
+                                app_type,
+                                model,
+                                loss_usd,
+                                reason,
+                                ..
+                            } => {
+                                let t_short = theme::tool_short_name(&app_type, &app_type);
+                                let txt = format!("{} · CACHE↓ -{}", t_short, app.config.format_cost(loss_usd));
+                                let reason_str = match (reason, lang.is_en()) {
+                                    (CliffReason::IdleOverTtl { idle_secs, ttl_secs }, true) => {
+                                        format!("idle {}s > {}s TTL", idle_secs, ttl_secs)
+                                    }
+                                    (CliffReason::IdleOverTtl { idle_secs, ttl_secs }, false) => {
+                                        format!("空闲 {}s 超过 {}s TTL", idle_secs, ttl_secs)
+                                    }
+                                    (CliffReason::Unknown, true) => "prefix/system changed or miss".to_string(),
+                                    (CliffReason::Unknown, false) => "前缀变化或上游未命中".to_string(),
+                                };
+                                let msg = if lang.is_en() {
+                                    format!(
+                                        "{} Cache Cliff ({}): ~{} extra ({})",
+                                        t_short,
+                                        StatsEngine::short_model_name(&model),
+                                        app.config.format_cost(loss_usd),
+                                        reason_str
+                                    )
+                                } else {
+                                    format!(
+                                        "{} 缓存断层（{}）：本次约多花 {}（原因：{}）",
+                                        t_short,
+                                        StatsEngine::short_model_name(&model),
+                                        app.config.format_cost(loss_usd),
+                                        reason_str
+                                    )
+                                };
+                                (txt, t.danger, msg, 2usize)
+                            }
+                            HudAlertKind::ContextWarn {
+                                app_type,
+                                model,
+                                pct,
+                                context_tokens,
+                                window_tokens,
+                                ..
+                            } => {
+                                let t_short = theme::tool_short_name(&app_type, &app_type);
+                                let txt = format!("{} · CTX {:.0}%", t_short, pct);
+                                let msg = if lang.is_en() {
+                                    format!(
+                                        "{} Context Growing ({}): {} / {} ({:.1}%)",
+                                        t_short,
+                                        StatsEngine::short_model_name(&model),
+                                        StatsEngine::format_compact(context_tokens),
+                                        StatsEngine::format_compact(window_tokens),
+                                        pct
+                                    )
+                                } else {
+                                    format!(
+                                        "{} 上下文偏大（{}）：{} / {}（{:.1}%）",
+                                        t_short,
+                                        StatsEngine::short_model_name(&model),
+                                        StatsEngine::format_compact(context_tokens),
+                                        StatsEngine::format_compact(window_tokens),
+                                        pct
+                                    )
+                                };
+                                (txt, t.warning, msg, 1usize)
+                            }
+                        };
+                        if health_eval.extra_count > 0 {
+                            badge_txt.push_str(" •");
+                            tip.push_str(&if lang.is_en() {
+                                format!("\n+{} more alert(s) — click to inspect", health_eval.extra_count)
+                            } else {
+                                format!("\n另有 {} 项提醒 — 点击查看详情", health_eval.extra_count)
+                            });
+                        }
+                        let badge_resp = crate::ui::pill_badge(ui, &badge_txt, badge_col, t);
+                        let click_resp = ui
+                            .interact(
+                                badge_resp.rect,
+                                ui.id().with("hud_health_alert_badge"),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_text(tip);
+                        if click_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if click_resp.clicked() {
+                            app.cost_dropdown_open = true;
+                            app.flyout_pinned = true;
+                            app.flyout_tab = target_flyout_tab;
+                        }
+                    } else if app.config.session_health_enabled
+                        && app.config.show_hud_context
+                        && let Some(latest) = app.session_health.sessions.first()
+                        && latest.latest_context_tokens > 0
+                    {
+                        hud_metric_vdiv(ui, t, 14.0, extra_div_pad, &mut rendered_divs);
+                        let t_short = theme::tool_short_name(&latest.app_type, &latest.app_type);
+                        let ctx_col = if latest.context_pct >= app.config.context_danger_pct {
+                            t.danger
+                        } else if latest.context_pct >= app.config.context_warn_pct {
+                            t.warning
+                        } else {
+                            theme::tool_color(&latest.app_type)
+                        };
+                        let ctx_txt = format!("{} CTX {:.0}%", t_short, latest.context_pct);
+                        let ctx_tip = if lang.is_en() {
+                            format!(
+                                "Latest Active Session ({} · {}):\nContext: {} / {} ({:.1}%)\nHit Rate: {:.0}% · Click to inspect all sessions",
+                                t_short,
+                                StatsEngine::short_model_name(&latest.model),
+                                StatsEngine::format_compact(latest.latest_context_tokens),
+                                StatsEngine::format_compact(latest.effective_window),
+                                latest.context_pct,
+                                latest.latest_hit_rate_pct
+                            )
+                        } else {
+                            format!(
+                                "最近活跃会话（{} · {}）：\n当前上下文: {} / {}（{:.1}%）\n缓存命中: {:.0}% · 点击查看全部活跃会话",
+                                t_short,
+                                StatsEngine::short_model_name(&latest.model),
+                                StatsEngine::format_compact(latest.latest_context_tokens),
+                                StatsEngine::format_compact(latest.effective_window),
+                                latest.context_pct,
+                                latest.latest_hit_rate_pct
+                            )
+                        };
+                        let badge_resp = crate::ui::pill_badge(ui, &ctx_txt, ctx_col, t);
+                        let click_resp = ui
+                            .interact(
+                                badge_resp.rect,
+                                ui.id().with("hud_health_context_badge"),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_text(ctx_tip);
+                        if click_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if click_resp.clicked() {
+                            app.cost_dropdown_open = true;
+                            app.flyout_pinned = true;
+                            app.flyout_tab = 1;
+                        }
+                    }
                 });
                 let extra_total = (rendered_divs as f32) * extra_div_pad * 2.0;
                 let raw_compact_data_w = (content.response.rect.width() - extra_total).max(0.0);

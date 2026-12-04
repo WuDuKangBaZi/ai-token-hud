@@ -1,7 +1,66 @@
+use std::collections::HashMap;
+use std::path::Path;
 use eframe::egui;
 
 use crate::app::TokenHudApp;
-use crate::switcher::{ProviderProfile, SwitchTool};
+use crate::switcher::{
+    ApiKeyEndpoint, ApiProtocol, ProviderProfile, SwitchTool, ToolDeploymentOverride,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelsFetchTarget {
+    Profile,
+    Endpoint,
+}
+
+#[derive(Debug, Clone)]
+pub struct EndpointEditorState {
+    pub open: bool,
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub protocol: ApiProtocol,
+    pub base_url: String,
+    pub api_key: String,
+    pub reveal_key: bool,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub notes: String,
+    pub target_tools: Vec<SwitchTool>,
+    pub tool_overrides: HashMap<String, ToolDeploymentOverride>,
+    pub show_overrides: bool,
+    pub expanded_override_tool: Option<SwitchTool>,
+    pub fetched_models: Vec<String>,
+    pub model_filter: String,
+    pub is_fetching_models: bool,
+    pub fetch_models_status: Option<(bool, String)>,
+    pub error: Option<String>,
+}
+
+impl Default for EndpointEditorState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            editing_id: None,
+            name: String::new(),
+            protocol: ApiProtocol::OpenAi,
+            base_url: String::new(),
+            api_key: String::new(),
+            reveal_key: false,
+            default_model: String::new(),
+            models: Vec::new(),
+            notes: String::new(),
+            target_tools: Vec::new(),
+            tool_overrides: HashMap::new(),
+            show_overrides: false,
+            expanded_override_tool: None,
+            fetched_models: Vec::new(),
+            model_filter: String::new(),
+            is_fetching_models: false,
+            fetch_models_status: None,
+            error: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SwitcherEditorState {
@@ -190,14 +249,33 @@ impl TokenHudApp {
                     &mut self.provider_store,
                     imported,
                 );
-                let _ = self.provider_store.save();
+                let sync_rep = if self.switcher_hub_mode {
+                    self.provider_store.sync_all_standalone_to_endpoints()
+                } else {
+                    Default::default()
+                };
+                if !cfg!(test) {
+                    let _ = self.provider_store.save();
+                }
                 self.sync_tray_menu();
                 self.switcher_status = Some((
                     true,
                     if lang.is_en() {
+                        if sync_rep.endpoints_created > 0 || sync_rep.profiles_linked > 0 {
+                            format!(
+                                "CC Switch import complete: {} scanned ({} added, {} updated), synced to {} shared endpoint(s).",
+                                total, report.added, report.updated, sync_rep.endpoints_created
+                            )
+                        } else {
+                            format!(
+                                "CC Switch import complete: {} scanned ({} added, {} updated).",
+                                total, report.added, report.updated
+                            )
+                        }
+                    } else if sync_rep.endpoints_created > 0 || sync_rep.profiles_linked > 0 {
                         format!(
-                            "CC Switch import complete: {} scanned ({} added, {} updated).",
-                            total, report.added, report.updated
+                            "已从 CC Switch 导入 {} 条渠道（新增 {}，更新 {}），并同步生成 {} 个共享接口。",
+                            total, report.added, report.updated, sync_rep.endpoints_created
                         )
                     } else {
                         format!(
@@ -224,14 +302,33 @@ impl TokenHudApp {
                     &mut self.provider_store,
                     imported,
                 );
-                let _ = self.provider_store.save();
+                let sync_rep = if self.switcher_hub_mode {
+                    self.provider_store.sync_all_standalone_to_endpoints()
+                } else {
+                    Default::default()
+                };
+                if !cfg!(test) {
+                    let _ = self.provider_store.save();
+                }
                 self.sync_tray_menu();
                 self.switcher_status = Some((
                     true,
                     if lang.is_en() {
+                        if sync_rep.endpoints_created > 0 || sync_rep.profiles_linked > 0 {
+                            format!(
+                                "Codex Plus Plus import complete: {} scanned ({} added, {} updated), synced to {} shared endpoint(s).",
+                                total, report.added, report.updated, sync_rep.endpoints_created
+                            )
+                        } else {
+                            format!(
+                                "Codex Plus Plus import complete: {} scanned ({} added, {} updated).",
+                                total, report.added, report.updated
+                            )
+                        }
+                    } else if sync_rep.endpoints_created > 0 || sync_rep.profiles_linked > 0 {
                         format!(
-                            "Codex Plus Plus import complete: {} scanned ({} added, {} updated).",
-                            total, report.added, report.updated
+                            "已从 Codex Plus Plus 导入 {} 条渠道（新增 {}，更新 {}），并同步生成 {} 个共享接口。",
+                            total, report.added, report.updated, sync_rep.endpoints_created
                         )
                     } else {
                         format!(
@@ -374,7 +471,7 @@ impl TokenHudApp {
         let ctx_rep = ctx.clone();
         std::thread::spawn(move || {
             let res = crate::switcher::models::fetch_provider_models(tool, &effective_url, &api_key);
-            let _ = tx.send(res);
+            let _ = tx.send((ModelsFetchTarget::Profile, res));
             ctx_rep.request_repaint();
         });
     }
@@ -475,5 +572,374 @@ impl TokenHudApp {
                     .to_string(),
             ));
         }
+    }
+
+    pub fn open_endpoint_editor_new(&mut self) {
+        self.switcher_hub_mode = true;
+        self.switcher_editor.open = false;
+        self.switcher_editor.error = None;
+        let installed = self.installed_switch_tools();
+        let default_targets: Vec<SwitchTool> = ApiProtocol::OpenAi
+            .recommended_tools()
+            .iter()
+            .copied()
+            .filter(|t| installed.is_empty() || installed.contains(t))
+            .collect();
+        self.endpoint_editor = EndpointEditorState {
+            open: true,
+            protocol: ApiProtocol::OpenAi,
+            target_tools: default_targets,
+            ..Default::default()
+        };
+    }
+
+    pub fn open_endpoint_editor_edit(
+        &mut self,
+        endpoint: &ApiKeyEndpoint,
+        focus_tool: Option<SwitchTool>,
+    ) {
+        self.switcher_hub_mode = true;
+        self.switcher_editor.open = false;
+        self.switcher_editor.error = None;
+        let has_overrides = endpoint.tool_overrides.values().any(|o| !o.is_empty());
+        let expanded = focus_tool.or_else(|| {
+            endpoint
+                .target_tools
+                .iter()
+                .copied()
+                .find(|t| endpoint.override_for(*t).is_some_and(|o| !o.is_empty()))
+        });
+        self.endpoint_editor = EndpointEditorState {
+            open: true,
+            editing_id: Some(endpoint.id.clone()),
+            name: endpoint.name.clone(),
+            protocol: endpoint.protocol,
+            base_url: endpoint.base_url.clone(),
+            api_key: endpoint.api_key.clone(),
+            reveal_key: false,
+            default_model: endpoint.default_model.clone(),
+            models: endpoint.models.clone(),
+            notes: endpoint.notes.clone(),
+            target_tools: endpoint.target_tools.clone(),
+            tool_overrides: endpoint.tool_overrides.clone(),
+            show_overrides: focus_tool.is_some() || has_overrides,
+            expanded_override_tool: expanded,
+            fetched_models: Vec::new(),
+            model_filter: String::new(),
+            is_fetching_models: false,
+            fetch_models_status: None,
+            error: None,
+        };
+    }
+
+    pub fn trigger_fetch_endpoint_models(&mut self, ctx: &egui::Context) {
+        if self.endpoint_editor.is_fetching_models {
+            return;
+        }
+        let lang = self.config.lang();
+        let url = self.endpoint_editor.base_url.trim().to_string();
+        if url.is_empty() {
+            self.endpoint_editor.fetch_models_status = Some((
+                false,
+                lang.tr("请先填写 Base URL 再获取模型列表", "Please enter Base URL first")
+                    .to_string(),
+            ));
+            return;
+        }
+        if let Err(e) = crate::http_client::parse_http_url(&url) {
+            self.endpoint_editor.fetch_models_status = Some((false, e));
+            return;
+        }
+
+        self.endpoint_editor.is_fetching_models = true;
+        self.endpoint_editor.fetch_models_status = None;
+        let hint_tool = self.endpoint_editor.protocol.fetch_tool_hint();
+        let api_key = self.endpoint_editor.api_key.clone();
+        let tx = self.models_fetch_tx.clone();
+        let ctx_rep = ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::switcher::models::fetch_provider_models(hint_tool, &url, &api_key);
+            let _ = tx.send((ModelsFetchTarget::Endpoint, res));
+            ctx_rep.request_repaint();
+        });
+    }
+
+    pub fn save_endpoint_editor(&mut self, deploy_after_save: bool) {
+        let lang = self.config.lang();
+        let name = self.endpoint_editor.name.trim().to_string();
+        if name.is_empty() {
+            self.endpoint_editor.error = Some(
+                lang.tr("请填写共享接口名称", "Shared endpoint name is required")
+                    .to_string(),
+            );
+            return;
+        }
+        if !self.endpoint_editor.base_url.trim().is_empty()
+            && let Err(e) = crate::http_client::parse_http_url(&self.endpoint_editor.base_url)
+        {
+            self.endpoint_editor.error = Some(e);
+            return;
+        }
+
+        let mut ep = self
+            .endpoint_editor
+            .editing_id
+            .as_deref()
+            .and_then(|id| self.provider_store.find_endpoint(id).cloned())
+            .unwrap_or_else(|| ApiKeyEndpoint::new(&name, self.endpoint_editor.protocol));
+
+        ep.name = name;
+        ep.protocol = self.endpoint_editor.protocol;
+        ep.base_url = self.endpoint_editor.base_url.trim().to_string();
+        ep.api_key = self.endpoint_editor.api_key.trim().to_string();
+        ep.default_model = self.endpoint_editor.default_model.trim().to_string();
+        ep.models = ApiKeyEndpoint::normalize_models(&self.endpoint_editor.models);
+        ep.notes = self.endpoint_editor.notes.trim().to_string();
+        ep.target_tools = ApiKeyEndpoint::normalize_target_tools(&self.endpoint_editor.target_tools);
+        ep.tool_overrides = self.endpoint_editor.tool_overrides.clone();
+
+        let saved_id = ep.id.clone();
+        let active_linked = self.provider_store.sync_endpoint(ep);
+        if !cfg!(test) {
+            let _ = self.provider_store.save();
+        }
+        self.sync_tray_menu();
+        self.endpoint_editor.open = false;
+        self.endpoint_editor.error = None;
+
+        if deploy_after_save {
+            self.deploy_endpoint(&saved_id, None);
+        } else if !cfg!(test) && !active_linked.is_empty() {
+            let tools: Vec<SwitchTool> = active_linked.into_iter().map(|(t, _)| t).collect();
+            let home = crate::switcher::default_home_dir();
+            let backup = crate::switcher::default_backup_root();
+            self.deploy_endpoint_subset(&saved_id, &tools, &home, &backup);
+        } else {
+            self.switcher_status = Some((
+                true,
+                lang.tr("共享接口已保存", "Shared endpoint saved")
+                    .to_string(),
+            ));
+        }
+    }
+
+    pub fn deploy_endpoint(&mut self, endpoint_id: &str, single_tool: Option<SwitchTool>) {
+        let lang = self.config.lang();
+        let Some(mut ep) = self.provider_store.find_endpoint(endpoint_id).cloned() else {
+            self.switcher_status = Some((
+                false,
+                lang.tr("未找到目标共享接口", "Target shared endpoint not found")
+                    .to_string(),
+            ));
+            return;
+        };
+
+        let tools_to_deploy: Vec<SwitchTool> = if let Some(tool) = single_tool {
+            if !ep.target_tools.contains(&tool) {
+                ep.target_tools.push(tool);
+                self.provider_store.sync_endpoint(ep);
+            }
+            vec![tool]
+        } else {
+            if ep.target_tools.is_empty() {
+                self.switcher_status = Some((
+                    false,
+                    lang.tr(
+                        "请先在编辑页勾选至少一个部署目标工具",
+                        "Select at least one target tool in Edit first",
+                    )
+                    .to_string(),
+                ));
+                return;
+            }
+            let installed = self.installed_switch_tools();
+            let filtered: Vec<SwitchTool> = ep
+                .target_tools
+                .iter()
+                .copied()
+                .filter(|t| installed.contains(t))
+                .collect();
+            if filtered.is_empty() {
+                ep.target_tools.clone()
+            } else {
+                filtered
+            }
+        };
+
+        if cfg!(test) {
+            return;
+        }
+        let home = crate::switcher::default_home_dir();
+        let backup = crate::switcher::default_backup_root();
+        self.deploy_endpoint_subset(endpoint_id, &tools_to_deploy, &home, &backup);
+    }
+
+    pub fn deploy_endpoint_subset(
+        &mut self,
+        endpoint_id: &str,
+        tools: &[SwitchTool],
+        home: &Path,
+        backup: &Path,
+    ) {
+        let lang = self.config.lang();
+        let ep_name = self
+            .provider_store
+            .find_endpoint(endpoint_id)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| endpoint_id.to_string());
+
+        let mut succeeded: Vec<&'static str> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+
+        for &tool in tools {
+            let Some(profile) = self
+                .provider_store
+                .linked_profile(endpoint_id, tool)
+                .cloned()
+            else {
+                failed.push(format!("{}: profile missing", tool.display_name()));
+                continue;
+            };
+            match crate::switcher::adapter(tool).apply_profile(home, backup, &profile) {
+                Ok(_) => {
+                    self.provider_store.set_active(tool, &profile.id);
+                    succeeded.push(tool.display_name());
+                }
+                Err(e) => {
+                    failed.push(format!("{}: {}", tool.display_name(), e));
+                }
+            }
+        }
+
+        let save_warn = if !cfg!(test) {
+            self.provider_store.save().err()
+        } else {
+            None
+        };
+        self.refresh_switcher_live();
+        self.sync_tray_menu();
+
+        if failed.is_empty() {
+            let joined = succeeded.join(" · ");
+            let msg = if lang.is_en() {
+                format!(
+                    "Deployed \"{}\" to {} tool(s): {}. Restart CLI sessions to take effect.{}",
+                    ep_name,
+                    succeeded.len(),
+                    joined,
+                    save_warn
+                        .map(|e| format!(" [warn: {}]", e))
+                        .unwrap_or_default()
+                )
+            } else {
+                format!(
+                    "已将共享接口「{}」部署到 {} 个工具：{}（新开或重启终端生效）。{}",
+                    ep_name,
+                    succeeded.len(),
+                    joined,
+                    save_warn
+                        .map(|e| format!("（保存警告: {}）", e))
+                        .unwrap_or_default()
+                )
+            };
+            self.switcher_status = Some((true, msg));
+        } else if !succeeded.is_empty() {
+            let msg = if lang.is_en() {
+                format!(
+                    "Partially deployed \"{}\" (OK: {}; Failed: {}).",
+                    ep_name,
+                    succeeded.join(", "),
+                    failed.join(" | ")
+                )
+            } else {
+                format!(
+                    "「{}」部分部署成功（成功: {}；失败: {}）。",
+                    ep_name,
+                    succeeded.join("、"),
+                    failed.join(" | ")
+                )
+            };
+            self.switcher_status = Some((false, msg));
+        } else {
+            let msg = if lang.is_en() {
+                format!("Deploy failed for \"{}\": {}", ep_name, failed.join(" | "))
+            } else {
+                format!("「{}」部署失败: {}", ep_name, failed.join(" | "))
+            };
+            self.switcher_status = Some((false, msg));
+        }
+    }
+
+    pub fn promote_profile_to_endpoint(&mut self, profile_id: &str) {
+        let lang = self.config.lang();
+        let Some(ep_id) = self.provider_store.promote_profile_to_endpoint(profile_id) else {
+            self.switcher_status = Some((
+                false,
+                lang.tr(
+                    "无法将官方直连配置转为共享接口",
+                    "Cannot promote official mode profile to a shared endpoint",
+                )
+                .to_string(),
+            ));
+            return;
+        };
+        if !cfg!(test) {
+            let _ = self.provider_store.save();
+        }
+        self.sync_tray_menu();
+        if let Some(ep) = self.provider_store.find_endpoint(&ep_id).cloned() {
+            self.open_endpoint_editor_edit(&ep, None);
+            self.switcher_status = Some((
+                true,
+                lang.tr(
+                    "已转为共享接口！现在可直接在下方勾选 Codex / OpenCode 等更多目标工具并部署。",
+                    "Promoted to shared endpoint! Check additional tools below and click Save & Deploy.",
+                )
+                .to_string(),
+            ));
+        }
+    }
+
+    pub fn sync_own_configs_to_endpoints(&mut self) {
+        let lang = self.config.lang();
+        let installed = self.installed_switch_tools();
+        let live_captured = if cfg!(test) {
+            0
+        } else {
+            let home = crate::switcher::default_home_dir();
+            self.provider_store
+                .capture_missing_live_profiles(&home, &installed)
+        };
+        let report = self.provider_store.sync_all_standalone_to_endpoints();
+        if live_captured == 0 && report.endpoints_created == 0 && report.profiles_linked == 0 {
+            self.switcher_status = Some((
+                true,
+                lang.tr(
+                    "自身已有渠道与本机各工具配置均已同步至共享接口，暂无新增项。",
+                    "All existing profiles and live local configs are already synced.",
+                )
+                .to_string(),
+            ));
+            return;
+        }
+        if !cfg!(test) {
+            let _ = self.provider_store.save();
+        }
+        self.refresh_switcher_live();
+        self.sync_tray_menu();
+        self.switcher_status = Some((
+            true,
+            if lang.is_en() {
+                format!(
+                    "Synced own configs: {} live config(s) captured, {} profile(s) linked into {} shared endpoint(s).",
+                    live_captured, report.profiles_linked, report.endpoints_created
+                )
+            } else {
+                format!(
+                    "已从自身配置同步：捕获 {} 条本机当前配置，将 {} 条工具渠道汇总/关联为 {} 个共享接口（原有激活状态已保留）。",
+                    live_captured, report.profiles_linked, report.endpoints_created
+                )
+            },
+        ));
     }
 }

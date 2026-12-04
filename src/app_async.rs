@@ -278,62 +278,108 @@ impl TokenHudApp {
             self.switcher_probe_results.insert(pid, res);
         }
 
-        while let Ok(res) = self.models_fetch_rx.try_recv() {
-            self.switcher_editor.is_fetching_models = false;
-            match res {
-                Ok(models) => {
-                    let count = models.len();
-                    if self.switcher_editor.model.trim().is_empty() {
-                        if let Some(first) = models.first() {
-                            self.switcher_editor.model = first.clone();
+        while let Ok((target, res)) = self.models_fetch_rx.try_recv() {
+            match target {
+                crate::app::ModelsFetchTarget::Profile => {
+                    self.switcher_editor.is_fetching_models = false;
+                    match res {
+                        Ok(models) => {
+                            let count = models.len();
+                            if self.switcher_editor.model.trim().is_empty() {
+                                if let Some(first) = models.first() {
+                                    self.switcher_editor.model = first.clone();
+                                }
+                            }
+                            self.switcher_editor.fetched_models = models;
+                            if self.switcher_selected_tool == SwitchTool::Codex
+                                && !self.switcher_editor.is_official
+                            {
+                                let primary = self.switcher_editor.model.trim().to_string();
+                                self.switcher_editor.extra_models = self
+                                    .switcher_editor
+                                    .fetched_models
+                                    .iter()
+                                    .filter(|m| !m.eq_ignore_ascii_case(&primary))
+                                    .cloned()
+                                    .collect();
+                                self.switcher_editor.fetch_models_status = Some((
+                                    true,
+                                    if lang.is_en() {
+                                        format!(
+                                            "Fetched {} model(s) and synced to Codex model catalog. Click any chip below to set the default model.",
+                                            count
+                                        )
+                                    } else {
+                                        format!(
+                                            "已获取 {} 个模型并同步到 Codex 模型目录；点击下方标签可设为默认模型。",
+                                            count
+                                        )
+                                    },
+                                ));
+                            } else {
+                                self.switcher_editor.fetch_models_status = Some((
+                                    true,
+                                    if lang.is_en() {
+                                        format!(
+                                            "Fetched {} model(s). Click any chip below to fill.",
+                                            count
+                                        )
+                                    } else {
+                                        format!("已获取 {} 个模型，点击下方标签即可填入。", count)
+                                    },
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            self.switcher_editor.fetch_models_status = Some((
+                                false,
+                                if lang.is_en() {
+                                    format!("Failed to fetch models: {}", e)
+                                } else {
+                                    format!("获取模型失败: {}", e)
+                                },
+                            ));
                         }
                     }
-                    self.switcher_editor.fetched_models = models;
-                    if self.switcher_selected_tool == SwitchTool::Codex
-                        && !self.switcher_editor.is_official
-                    {
-                        let primary = self.switcher_editor.model.trim().to_string();
-                        self.switcher_editor.extra_models = self
-                            .switcher_editor
-                            .fetched_models
-                            .iter()
-                            .filter(|m| !m.eq_ignore_ascii_case(&primary))
-                            .cloned()
-                            .collect();
-                        self.switcher_editor.fetch_models_status = Some((
-                            true,
-                            if lang.is_en() {
-                                format!(
-                                    "Fetched {} model(s) and synced to Codex model catalog. Click any chip below to set the default model.",
-                                    count
-                                )
-                            } else {
-                                format!(
-                                    "已获取 {} 个模型并同步到 Codex 模型目录；点击下方标签可设为默认模型。",
-                                    count
-                                )
-                            },
-                        ));
-                    } else {
-                        self.switcher_editor.fetch_models_status = Some((
-                            true,
-                            if lang.is_en() {
-                                format!("Fetched {} model(s). Click any chip below to fill.", count)
-                            } else {
-                                format!("已获取 {} 个模型，点击下方标签即可填入。", count)
-                            },
-                        ));
-                    }
                 }
-                Err(e) => {
-                    self.switcher_editor.fetch_models_status = Some((
-                        false,
-                        if lang.is_en() {
-                            format!("Failed to fetch models: {}", e)
-                        } else {
-                            format!("获取模型失败: {}", e)
-                        },
-                    ));
+                crate::app::ModelsFetchTarget::Endpoint => {
+                    self.endpoint_editor.is_fetching_models = false;
+                    match res {
+                        Ok(models) => {
+                            let count = models.len();
+                            if self.endpoint_editor.default_model.trim().is_empty()
+                                && let Some(first) = models.first()
+                            {
+                                self.endpoint_editor.default_model = first.clone();
+                            }
+                            self.endpoint_editor.fetched_models = models.clone();
+                            self.endpoint_editor.models = models;
+                            self.endpoint_editor.fetch_models_status = Some((
+                                true,
+                                if lang.is_en() {
+                                    format!(
+                                        "Fetched {} model(s) and synced to shared model list. Click any chip below to set default model.",
+                                        count
+                                    )
+                                } else {
+                                    format!(
+                                        "已获取 {} 个模型并同步至共享模型列表；点击下方标签可切换默认模型。",
+                                        count
+                                    )
+                                },
+                            ));
+                        }
+                        Err(e) => {
+                            self.endpoint_editor.fetch_models_status = Some((
+                                false,
+                                if lang.is_en() {
+                                    format!("Failed to fetch models: {}", e)
+                                } else {
+                                    format!("获取模型失败: {}", e)
+                                },
+                            ));
+                        }
+                    }
                 }
             }
         }

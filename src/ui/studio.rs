@@ -650,6 +650,102 @@ fn render_appearance_page(app: &mut TokenHudApp, ui: &mut egui::Ui, root_ctx: &e
         });
 
         ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if toggle_switch(ui, &mut app.config.session_health_enabled, t).changed() {
+                app.config.save();
+            }
+            ui.label(
+                RichText::new(lang.tr("启用会话健康与缓存预警", "Session Health & Cache Alerts"))
+                    .size(11.5)
+                    .color(t.text_secondary),
+            );
+            if app.config.session_health_enabled {
+                if toggle_switch(ui, &mut app.config.cache_countdown_enabled, t).changed() {
+                    app.config.save();
+                }
+                ui.label(
+                    RichText::new(lang.tr("缓存到期倒计时", "Cache TTL Countdown"))
+                        .size(11.0)
+                        .color(t.text_muted),
+                );
+                if toggle_switch(ui, &mut app.config.burst_alert_enabled, t).changed() {
+                    app.config.save();
+                }
+                ui.label(
+                    RichText::new(lang.tr("高频烧钱 Burst", "Burst Alert"))
+                        .size(11.0)
+                        .color(t.text_muted),
+                );
+                if toggle_switch(ui, &mut app.config.show_hud_context, t).changed() {
+                    app.config.save();
+                }
+                ui.label(
+                    RichText::new(lang.tr("横条常驻上下文", "HUD Context %"))
+                        .size(11.0)
+                        .color(t.text_muted),
+                );
+                if toggle_switch(ui, &mut app.config.show_hud_burn_rate, t).changed() {
+                    app.config.save();
+                }
+                ui.label(
+                    RichText::new(lang.tr("横条常驻 $/h", "HUD Burn $/h"))
+                        .size(11.0)
+                        .color(t.text_muted),
+                );
+            }
+        });
+
+        if app.config.session_health_enabled {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(RichText::new(lang.tr("上下文预警/高危:", "Context Warn/Danger:")).size(11.0).color(t.text_muted));
+                let mut warn_pct = app.config.context_warn_pct;
+                if ui
+                    .add(egui::DragValue::new(&mut warn_pct).speed(1.0).range(30.0..=90.0).suffix("%").max_decimals(0))
+                    .changed()
+                {
+                    app.config.context_warn_pct = warn_pct;
+                    if app.config.context_danger_pct < warn_pct + 5.0 {
+                        app.config.context_danger_pct = (warn_pct + 5.0).min(98.0);
+                    }
+                    app.config.save();
+                }
+                let mut danger_pct = app.config.context_danger_pct;
+                if ui
+                    .add(egui::DragValue::new(&mut danger_pct).speed(1.0).range(40.0..=98.0).suffix("%").max_decimals(0))
+                    .changed()
+                {
+                    app.config.context_danger_pct = danger_pct.max(app.config.context_warn_pct + 5.0);
+                    app.config.save();
+                }
+
+                ui.label(RichText::new(lang.tr("断层最小损失:", "Cliff Min Loss:")).size(11.0).color(t.text_muted));
+                let mut cliff_loss = app.config.cache_cliff_min_loss_usd;
+                if ui
+                    .add(egui::DragValue::new(&mut cliff_loss).speed(0.02).range(0.01..=10.0).prefix("$").max_decimals(2))
+                    .changed()
+                {
+                    app.config.cache_cliff_min_loss_usd = cliff_loss;
+                    app.config.save();
+                }
+
+                ui.label(RichText::new(lang.tr("Burst冷却:", "Burst Cooldown:")).size(11.0).color(t.text_muted));
+                let mut cd_mins = app.config.burst_cooldown_mins;
+                if ui
+                    .add(egui::DragValue::new(&mut cd_mins).speed(1.0).range(1..=120).suffix("m"))
+                    .changed()
+                {
+                    app.config.burst_cooldown_mins = cd_mins;
+                    app.config.save();
+                }
+            });
+        }
+
+        ui.add_space(4.0);
         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, t.divider));
         ui.add_space(4.0);
 
