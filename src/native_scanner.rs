@@ -222,7 +222,8 @@ pub struct NativeScanner {
     #[allow(dead_code)]
     pub cache_file: PathBuf,
     cache_db: Option<NativeCacheDb>,
-    dirty_cursor_keys: HashSet<String>,
+    pub(crate) dirty_cursor_keys: HashSet<String>,
+    pub(crate) deleted_cursor_keys: HashSet<String>,
     dirty_daily_keys: HashSet<String>,
     dirty_session_day_keys: HashSet<String>,
     pending_today_records: Vec<TokenRecord>,
@@ -258,6 +259,7 @@ impl NativeScanner {
             cache_file: Self::db_path(),
             cache_db: None,
             dirty_cursor_keys: HashSet::new(),
+            deleted_cursor_keys: HashSet::new(),
             dirty_daily_keys: HashSet::new(),
             dirty_session_day_keys: HashSet::new(),
             pending_today_records: Vec::new(),
@@ -330,7 +332,7 @@ impl NativeScanner {
         let stale_cursors: Vec<String> = state
             .cursors
             .keys()
-            .filter(|p| !Path::new(p).exists())
+            .filter(|p| !Self::cursor_key_exists(p))
             .cloned()
             .collect();
         if !stale_cursors.is_empty() {
@@ -349,6 +351,7 @@ impl NativeScanner {
             cache_file: db_path,
             cache_db,
             dirty_cursor_keys: HashSet::new(),
+            deleted_cursor_keys: HashSet::new(),
             dirty_daily_keys: HashSet::new(),
             dirty_session_day_keys: HashSet::new(),
             pending_today_records: Vec::new(),
@@ -398,12 +401,41 @@ impl NativeScanner {
         }
     }
 
+    pub(crate) const OPENCODE_SESSION_CURSOR_SEP: &str = "#opencode-session:";
+
+    pub(crate) fn cursor_key_exists(key: &str) -> bool {
+        if Path::new(key).exists() {
+            return true;
+        }
+        if let Some((base, _)) = key.rsplit_once(Self::OPENCODE_SESSION_CURSOR_SEP) {
+            return Path::new(base).exists();
+        }
+        false
+    }
+
+    pub(crate) fn upsert_cursor(&mut self, key: String, cursor: FileCursor) {
+        self.deleted_cursor_keys.remove(&key);
+        self.dirty_cursor_keys.insert(key.clone());
+        self.state.cursors.insert(key, cursor);
+    }
+
+    pub(crate) fn remove_cursor(&mut self, key: &str) -> bool {
+        if self.state.cursors.remove(key).is_some() {
+            self.dirty_cursor_keys.remove(key);
+            self.deleted_cursor_keys.insert(key.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn has_pending_writes(&self) -> bool {
         self.needs_full_replace
             || self.cursors_dirty
             || self.archive_dirty
             || self.today_dirty
             || !self.dirty_cursor_keys.is_empty()
+            || !self.deleted_cursor_keys.is_empty()
             || !self.dirty_daily_keys.is_empty()
             || !self.dirty_session_day_keys.is_empty()
             || !self.pending_today_records.is_empty()
@@ -433,10 +465,15 @@ impl NativeScanner {
                         self.today_pruned_before,
                         &self.pending_today_records,
                     );
+                    if !self.deleted_cursor_keys.is_empty() {
+                        let deleted: Vec<String> = self.deleted_cursor_keys.iter().cloned().collect();
+                        let _ = db.delete_cursors(&deleted);
+                    }
                 }
             }
         }
         self.dirty_cursor_keys.clear();
+        self.deleted_cursor_keys.clear();
         self.dirty_daily_keys.clear();
         self.dirty_session_day_keys.clear();
         self.pending_today_records.clear();
@@ -474,6 +511,7 @@ impl NativeScanner {
         self.daily_archive = daily_archive;
         self.today_cache = today_cache;
         self.dirty_cursor_keys.clear();
+        self.deleted_cursor_keys.clear();
         self.dirty_daily_keys.clear();
         self.dirty_session_day_keys.clear();
         self.pending_today_records.clear();
@@ -498,7 +536,7 @@ impl NativeScanner {
             .state
             .cursors
             .keys()
-            .filter(|p| !Path::new(p).exists())
+            .filter(|p| !Self::cursor_key_exists(p))
             .cloned()
             .collect();
         let count = stale.len();
@@ -526,6 +564,8 @@ impl NativeScanner {
         self.scan_antigravity_sessions(config, today_start, &mut records, &mut cursor_dirty, &mut archive_dirty);
         self.scan_codex_sessions(config, today_start, &mut records, &mut cursor_dirty, &mut archive_dirty);
         self.scan_copilot_sessions(config, today_start, &mut records, &mut cursor_dirty, &mut archive_dirty);
+        self.scan_opencode_sessions(config, today_start, &mut records, &mut cursor_dirty, &mut archive_dirty);
+        self.scan_gemini_sessions(config, today_start, &mut records, &mut cursor_dirty, &mut archive_dirty);
 
         self.cursors_dirty |= cursor_dirty;
         self.archive_dirty |= archive_dirty;
@@ -539,7 +579,7 @@ impl NativeScanner {
         records
     }
 
-    fn compute_native_latency_ms(start_ms: i64, end_ms: i64, output_tokens: i64, min_ms: i64) -> i64 {
+    pub(crate) fn compute_native_latency_ms(start_ms: i64, end_ms: i64, output_tokens: i64, min_ms: i64) -> i64 {
         if start_ms <= 0 || end_ms <= start_ms {
             return 0;
         }
@@ -553,13 +593,13 @@ impl NativeScanner {
         delta
     }
 
-    fn parse_ts_ms(val: Option<&Value>) -> Option<i64> {
+    pub(crate) fn parse_ts_ms(val: Option<&Value>) -> Option<i64> {
         val.and_then(|v| v.as_str())
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.timestamp_millis())
     }
 
-    fn push_record_or_archive(
+    pub(crate) fn push_record_or_archive(
         &mut self,
         rec: TokenRecord,
         today_start: i64,

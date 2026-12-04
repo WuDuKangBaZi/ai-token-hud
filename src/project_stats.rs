@@ -108,6 +108,22 @@ impl SessionProjectIndex {
                 index_antigravity_brain_dir(&brain_dir, &mut self.map);
             }
         }
+
+        // 5. 索引 OpenCode 会话 (opencode.db session/session_v2 表直读 directory 与 title)
+        for db_path in crate::scanners::opencode::discover_opencode_dbs() {
+            index_opencode_db(&db_path, &mut self.map);
+        }
+
+        // 6. 索引 Gemini CLI 会话 (~/.gemini/tmp/<slug>/.project_root + projects.json + chats/)
+        let gemini_tmp = home.join(".gemini").join("tmp");
+        if gemini_tmp.exists() {
+            let projects_json = home.join(".gemini").join("projects.json");
+            index_gemini_tmp_dir(
+                &gemini_tmp,
+                projects_json.exists().then_some(projects_json.as_path()),
+                &mut self.map,
+            );
+        }
     }
 }
 
@@ -910,6 +926,251 @@ fn peek_codex_header(path: &Path, is_zst: bool) -> (Option<String>, Option<Strin
     (found_sid, found_cwd)
 }
 
+/// 5. 索引 OpenCode 会话库 (只读短连接读取 session/session_v2 的 directory 与 title)
+pub fn index_opencode_db(db_path: &Path, map: &mut HashMap<String, SessionMeta>) {
+    let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+
+    let mut tables = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session', 'session_v2')",
+    ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        for name in rows.flatten() {
+            tables.insert(name);
+        }
+    }
+    let sess_table = if tables.contains("session") {
+        "session"
+    } else if tables.contains("session_v2") {
+        "session_v2"
+    } else {
+        return;
+    };
+
+    let pragma_sql = if sess_table == "session" {
+        "PRAGMA table_info(session)"
+    } else {
+        "PRAGMA table_info(session_v2)"
+    };
+    let mut cols = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(pragma_sql)
+        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1))
+    {
+        for col in rows.flatten() {
+            cols.insert(col);
+        }
+    }
+    if !cols.contains("id") {
+        return;
+    }
+    let dir_expr = if cols.contains("directory") {
+        "COALESCE(directory, '')"
+    } else {
+        "''"
+    };
+    let title_expr = if cols.contains("title") {
+        "COALESCE(title, '')"
+    } else {
+        "''"
+    };
+    let sql = format!("SELECT id, {dir_expr}, {title_expr} FROM {sess_table}");
+    if let Ok(mut stmt) = conn.prepare(&sql)
+        && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+    {
+        for (sid, raw_dir, raw_title) in rows.flatten() {
+            if sid.trim().is_empty() {
+                continue;
+            }
+            let project_path = normalize_workspace_path(&raw_dir);
+            let project_name = if project_path.is_empty() {
+                String::new()
+            } else {
+                basename_from_path(&project_path)
+            };
+            let title = clean_session_title(&raw_title);
+            if !project_path.is_empty() || title.is_some() {
+                map.entry(sid).or_insert(SessionMeta {
+                    project_name,
+                    project_path,
+                    title,
+                });
+            }
+        }
+    }
+}
+
+fn parse_gemini_projects_json(path: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return out;
+    };
+    let obj = val
+        .get("projects")
+        .and_then(|p| p.as_object())
+        .or_else(|| val.as_object());
+    let Some(entries) = obj else {
+        return out;
+    };
+    for (k, v) in entries {
+        if let Some(vs) = v.as_str() {
+            let k_is_path = k.contains('/') || k.contains('\\') || k.contains(':');
+            let v_is_path = vs.contains('/') || vs.contains('\\') || vs.contains(':');
+            if k_is_path && !v_is_path && !vs.trim().is_empty() {
+                out.insert(vs.trim().to_string(), k.clone());
+            } else if v_is_path && !k.trim().is_empty() {
+                out.insert(k.trim().to_string(), vs.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn extract_gemini_msg_text(v: &Value) -> Option<String> {
+    if let Some(s) = v.get("content").and_then(|c| c.as_str()) {
+        return clean_session_title(s);
+    }
+    if let Some(arr) = v.get("content").and_then(|c| c.as_array()) {
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(|x| x.as_str())
+                && let Some(cleaned) = clean_session_title(t)
+            {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+fn peek_gemini_jsonl_meta(path: &Path) -> (Option<String>, Option<String>) {
+    let Ok(f) = File::open(path) else {
+        return (None, None);
+    };
+    let reader = BufReader::new(f);
+    let mut sid: Option<String> = None;
+    let mut title: Option<String> = None;
+
+    for line in reader.lines().take(32).flatten() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if sid.is_none()
+            && let Some(s) = v.get("sessionId").and_then(|x| x.as_str())
+            && !s.trim().is_empty()
+        {
+            sid = Some(s.trim().to_string());
+        }
+        if title.is_none() && v.get("type").and_then(|t| t.as_str()) == Some("user") {
+            title = extract_gemini_msg_text(&v);
+        }
+        if sid.is_some() && title.is_some() {
+            break;
+        }
+    }
+    (sid, title)
+}
+
+fn peek_gemini_json_meta(path: &Path) -> (Option<String>, Option<String>) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return (None, None);
+    };
+    let sid = v
+        .get("sessionId")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let title = v
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .and_then(|msgs| {
+            msgs.iter()
+                .find(|m| m.get("type").and_then(|t| t.as_str()) == Some("user"))
+                .and_then(extract_gemini_msg_text)
+        });
+    (sid, title)
+}
+
+/// 6. 索引 Gemini CLI 项目与会话 (~/.gemini/tmp/<slug>/.project_root + projects.json + chats/)
+pub fn index_gemini_tmp_dir(
+    tmp_dir: &Path,
+    projects_json: Option<&Path>,
+    map: &mut HashMap<String, SessionMeta>,
+) {
+    let slug_map = projects_json
+        .map(parse_gemini_projects_json)
+        .unwrap_or_default();
+    let Ok(proj_dirs) = fs::read_dir(tmp_dir) else {
+        return;
+    };
+
+    for proj in proj_dirs.flatten() {
+        let proj_path_dir = proj.path();
+        if !proj_path_dir.is_dir() {
+            continue;
+        }
+        let slug = proj.file_name().to_string_lossy().to_string();
+        let raw_root = fs::read_to_string(proj_path_dir.join(".project_root"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| slug_map.get(&slug).cloned())
+            .unwrap_or_default();
+
+        let project_path = normalize_workspace_path(&raw_root);
+        let project_name = if !project_path.is_empty() {
+            basename_from_path(&project_path)
+        } else {
+            slug.clone()
+        };
+
+        let chats_dir = proj_path_dir.join("chats");
+        let Ok(entries) = fs::read_dir(&chats_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_file() && name.starts_with("session-") {
+                let meta = if name.ends_with(".jsonl") {
+                    Some(peek_gemini_jsonl_meta(&p))
+                } else if name.ends_with(".json") {
+                    Some(peek_gemini_json_meta(&p))
+                } else {
+                    None
+                };
+                if let Some((Some(sid), title)) = meta
+                    && (!project_path.is_empty() || title.is_some())
+                {
+                    map.entry(sid).or_insert(SessionMeta {
+                        project_name: project_name.clone(),
+                        project_path: project_path.clone(),
+                        title,
+                    });
+                }
+            }
+        }
+    }
+}
+
 pub struct ProjectStatsEngine;
 
 impl ProjectStatsEngine {
@@ -1528,5 +1789,68 @@ name: Fix startup dev server port warning
         assert_eq!(today_sess.total_tokens, 3000, "Today must NOT be double-counted from daily_archive");
         let yest_sess = report.sessions.iter().find(|s| s.session_id == "sess-yest").unwrap();
         assert_eq!(yest_sess.total_tokens, 1500);
+    }
+
+    #[test]
+    fn test_opencode_and_gemini_project_attribution() {
+        let base = std::env::temp_dir().join(format!(
+            "ai_token_hud_proj_oc_gem_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1) OpenCode DB 归因测试
+        let oc_db = base.join("opencode.db");
+        let conn = Connection::open(&oc_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT);
+             INSERT INTO session (id, parent_id, directory, title) VALUES ('ses_oc_1', NULL, 'D:/Code/MyRepo', 'Refactor scanner');",
+        ).unwrap();
+        drop(conn);
+
+        let mut map = HashMap::new();
+        index_opencode_db(&oc_db, &mut map);
+        let oc_meta = map.get("ses_oc_1").expect("OpenCode session meta missing");
+        assert_eq!(oc_meta.project_name, "MyRepo");
+        assert_eq!(oc_meta.project_path, "D:\\Code\\MyRepo");
+        assert_eq!(oc_meta.title.as_deref(), Some("Refactor scanner"));
+
+        // 2) Gemini CLI .project_root 与 projects.json 归因测试
+        let gem_tmp = base.join("gemini_tmp");
+        let slug_a = gem_tmp.join("repo-alpha");
+        let slug_b = gem_tmp.join("hash-beta");
+        fs::create_dir_all(slug_a.join("chats")).unwrap();
+        fs::create_dir_all(slug_b.join("chats")).unwrap();
+        fs::write(slug_a.join(".project_root"), "/home/dev/alpha-proj\n").unwrap();
+        fs::write(
+            slug_a.join("chats").join("session-1.jsonl"),
+            concat!(
+                r#"{"sessionId":"gem-alpha-1","kind":"main"}"#, "\n",
+                r#"{"id":"u1","type":"user","content":"Implement auth middleware"}"#, "\n"
+            ),
+        ).unwrap();
+        fs::write(
+            slug_b.join("chats").join("session-2.json"),
+            r#"{"sessionId":"gem-beta-2","messages":[{"id":"u1","type":"user","content":"Inspect logs"}]}"#,
+        ).unwrap();
+        let projects_json = base.join("projects.json");
+        fs::write(
+            &projects_json,
+            r#"{"projects":{"/home/dev/beta-proj":"hash-beta"}}"#,
+        ).unwrap();
+
+        index_gemini_tmp_dir(&gem_tmp, Some(&projects_json), &mut map);
+        let alpha_meta = map.get("gem-alpha-1").expect("Gemini .project_root meta missing");
+        assert_eq!(alpha_meta.project_name, "alpha-proj");
+        assert_eq!(alpha_meta.project_path, "/home/dev/alpha-proj");
+        assert_eq!(alpha_meta.title.as_deref(), Some("Implement auth middleware"));
+
+        let beta_meta = map.get("gem-beta-2").expect("Gemini projects.json fallback missing");
+        assert_eq!(beta_meta.project_name, "beta-proj");
+        assert_eq!(beta_meta.project_path, "/home/dev/beta-proj");
+        assert_eq!(beta_meta.title.as_deref(), Some("Inspect logs"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

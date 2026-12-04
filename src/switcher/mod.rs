@@ -502,16 +502,17 @@ pub fn sanitize_toml_key(raw: &str) -> String {
     }
 }
 
-/// 移除 JSONC 中的 `//` 与 `/* ... */` 注释（严格保留字符串字面量内部内容）
+/// 移除 JSONC 中的可选 UTF-8 BOM、`//` 与 `/* ... */` 注释以及对象/数组尾随逗号（严格保留字符串字面量内部内容）
 pub fn strip_jsonc_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
+    let trimmed_bom = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let mut no_comments = String::with_capacity(trimmed_bom.len());
+    let mut chars = trimmed_bom.chars().peekable();
     let mut in_string = false;
     let mut escaped = false;
 
     while let Some(c) = chars.next() {
         if in_string {
-            out.push(c);
+            no_comments.push(c);
             if escaped {
                 escaped = false;
             } else if c == '\\' {
@@ -524,7 +525,7 @@ pub fn strip_jsonc_comments(input: &str) -> String {
 
         if c == '"' {
             in_string = true;
-            out.push(c);
+            no_comments.push(c);
         } else if c == '/' {
             match chars.peek() {
                 Some('/') => {
@@ -544,15 +545,55 @@ pub fn strip_jsonc_comments(input: &str) -> String {
                             break;
                         }
                         if nc == '\n' {
-                            out.push('\n');
+                            no_comments.push('\n');
                         }
                     }
                 }
-                _ => out.push(c),
+                _ => no_comments.push(c),
             }
         } else {
-            out.push(c);
+            no_comments.push(c);
         }
+    }
+
+    let mut out = String::with_capacity(no_comments.len());
+    let bytes = no_comments.as_bytes();
+    let mut i = 0;
+    in_string = false;
+    escaped = false;
+    while i < bytes.len() {
+        let ch = no_comments[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch_len;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+        if ch == ',' {
+            let mut j = i + ch_len;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'}' | b']') {
+                i += ch_len;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch_len;
     }
     out
 }
@@ -585,6 +626,12 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
         assert_eq!(parsed["url"], "https://opencode.ai/config.json");
         assert_eq!(parsed["note"], "keep // inside string");
+
+        let jsonc_trailing = "\u{feff}{\n  \"arr\": [\"a\", \"b\", // cmt\n  ],\n  \"obj\": { \"literal\": \"keep , } and , ]\", /* end */ },\n}";
+        let cleaned2 = strip_jsonc_comments(jsonc_trailing);
+        let parsed2: serde_json::Value = serde_json::from_str(&cleaned2).unwrap();
+        assert_eq!(parsed2["arr"], serde_json::json!(["a", "b"]));
+        assert_eq!(parsed2["obj"]["literal"], "keep , } and , ]");
     }
 
     #[test]

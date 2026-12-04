@@ -17,6 +17,14 @@ impl ToolDetector {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let config_dir = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
         let data_local_dir = dirs::data_local_dir().unwrap_or_else(|| home.join(".local").join("share"));
+        Self::scan_installed_tools_in(&home, &config_dir, &data_local_dir)
+    }
+
+    pub(crate) fn scan_installed_tools_in(
+        home: &std::path::Path,
+        config_dir: &std::path::Path,
+        data_local_dir: &std::path::Path,
+    ) -> Vec<ToolInfo> {
 
         #[allow(unused_mut)]
         let mut cursor_paths = vec![
@@ -74,7 +82,16 @@ impl ToolDetector {
                 vec![
                     home.join(".gemini").join("antigravity"),
                     home.join(".gemini").join("antigravity-cli"),
-                    home.join(".gemini"),
+                ],
+            ),
+            (
+                "gemini",
+                "Gemini CLI",
+                "#60a5fa",
+                vec![
+                    home.join(".gemini").join("tmp"),
+                    home.join(".gemini").join("projects.json"),
+                    home.join(".gemini").join(".env"),
                 ],
             ),
             (
@@ -139,6 +156,13 @@ impl ToolDetector {
                     break;
                 }
             }
+            if id == "gemini" && !detected {
+                let settings_path = home.join(".gemini").join("settings.json");
+                if crate::switcher::gemini::GeminiSwitcher::has_gemini_cli_auth_settings(&settings_path) {
+                    detected = true;
+                    detected_path = Some(settings_path.to_string_lossy().to_string());
+                }
+            }
 
             results.push(ToolInfo {
                 id: id.to_string(),
@@ -150,5 +174,37 @@ impl ToolDetector {
         }
 
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_detector_isolates_antigravity_and_gemini_cli() {
+        let base = std::env::temp_dir().join(format!("ai_token_hud_detector_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let cfg = base.join("cfg");
+        let local = base.join("local");
+        fs::create_dir_all(home.join(".gemini").join("antigravity")).unwrap();
+
+        let tools = ToolDetector::scan_installed_tools_in(&home, &cfg, &local);
+        let agy = tools.iter().find(|t| t.id == "agy").unwrap();
+        let gemini = tools.iter().find(|t| t.id == "gemini").unwrap();
+        assert!(agy.detected, "Antigravity dir should detect agy");
+        assert!(!gemini.detected, "Antigravity-only .gemini dir must NOT detect gemini");
+
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join(".gemini").join("tmp")).unwrap();
+        let tools2 = ToolDetector::scan_installed_tools_in(&home, &cfg, &local);
+        let agy2 = tools2.iter().find(|t| t.id == "agy").unwrap();
+        let gemini2 = tools2.iter().find(|t| t.id == "gemini").unwrap();
+        assert!(!agy2.detected, "Gemini-CLI-only .gemini dir must NOT detect agy");
+        assert!(gemini2.detected, ".gemini/tmp should detect gemini");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

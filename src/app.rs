@@ -43,6 +43,7 @@ pub struct TokenHudApp {
     pub history_cache: HistoryCache,
     pub period_base_cache: PeriodBaseCache,
     pub last_sync: Instant,
+    pub pending_file_sync: bool,
 
     // 工作台与导航状态
     pub show_settings_window: bool,
@@ -300,6 +301,7 @@ impl TokenHudApp {
             history_cache,
             period_base_cache: PeriodBaseCache::default(),
             last_sync: Instant::now(),
+            pending_file_sync: false,
             show_settings_window: false,
             settings_tab: 0,
             settings_window_size: None,
@@ -1073,13 +1075,20 @@ impl TokenHudApp {
         // 3. 接收异步汇率、模型定价目录、全量重扫、渠道测速、模型拉取与自动更新结果
         self.poll_async_channels();
 
-        // 4. 文件写入事件驱动增量同步 (Windows ReadDirectoryChangesW / Linux inotify 生效时零空闲轮询，仅在事件触发或跨零点时同步)
+        // 4. 文件写入事件驱动增量同步 (Windows ReadDirectoryChangesW / Linux inotify 生效时零空闲轮询，500ms 尾沿节流防高频 WAL 刷屏)
         let watcher_active = self.db_watcher.as_ref().is_some_and(|w| w.is_watching());
         let file_event_triggered = self.db_watcher.as_ref().is_some_and(|w| w.take_change());
+        if file_event_triggered {
+            self.pending_file_sync = true;
+        }
         let today_start = crate::history_cache::local_start_of_today();
         let crossed_midnight = today_start > self.collector.today_start;
         let fallback_poll = !watcher_active && self.last_sync.elapsed().as_secs() >= 30;
-        if file_event_triggered || crossed_midnight || fallback_poll {
+        let throttle = std::time::Duration::from_millis(500);
+        let elapsed_since_sync = self.last_sync.elapsed();
+        let throttled_file_sync = self.pending_file_sync && elapsed_since_sync >= throttle;
+        if throttled_file_sync || crossed_midnight || fallback_poll {
+            self.pending_file_sync = false;
             if crossed_midnight {
                 self.collector.flush_native_cache();
                 self.history_cache.sync_historical_if_needed(&self.collector.db_path, &self.config);
@@ -1096,6 +1105,9 @@ impl TokenHudApp {
                 self.cached_speed = self.collector.get_realtime_speed();
             }
             self.last_sync = Instant::now();
+        } else if self.pending_file_sync {
+            let remain = throttle.saturating_sub(elapsed_since_sync);
+            ctx.request_repaint_after(remain.max(std::time::Duration::from_millis(16)));
         }
         // 节流刷盘：距离上次写入 >= 10s 时仅落盘发生变更的缓存文件
         self.collector.native_scanner.flush_if_due();

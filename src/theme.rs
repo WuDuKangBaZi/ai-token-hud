@@ -313,6 +313,7 @@ pub fn tool_color(id: &str) -> Color32 {
         "cline" => Color32::from_rgb(34, 211, 238),
         "continue" => Color32::from_rgb(167, 139, 250),
         "opencode" => Color32::from_rgb(244, 114, 182),
+        "gemini" => Color32::from_rgb(96, 165, 250),
         _ => CORAL,
     }
 }
@@ -328,6 +329,7 @@ pub fn tool_short_name<'a>(id: &str, fallback: &'a str) -> &'a str {
         "cline" => "Cline",
         "continue" => "Continue",
         "opencode" => "OpenCode",
+        "gemini" => "Gemini CLI",
         _ => fallback,
     }
 }

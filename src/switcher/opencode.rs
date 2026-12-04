@@ -320,6 +320,9 @@ impl ToolSwitcher for OpenCodeSwitcher {
             }
         } else {
             let pk = Self::resolve_provider_key(profile);
+            if let Some(Value::Array(disabled)) = cfg.get_mut("disabled_providers") {
+                disabled.retain(|v| v.as_str().map(str::trim) != Some(pk.as_str()));
+            }
             let mut providers = match cfg.remove("provider") {
                 Some(Value::Object(m)) => m,
                 _ => Map::new(),
@@ -468,6 +471,75 @@ mod tests {
         let auth_after: Value = serde_json::from_str(&fs::read_to_string(&auth).unwrap()).unwrap();
         assert_eq!(auth_after["existing_p"]["key"], "sk-keep");
         assert_eq!(auth_after["tflow"]["key"], "sk-tflow-123");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_opencode_jsonc_trailing_commas_and_disabled_providers() {
+        let home = temp_home("trailing_commas");
+        let backup = home.join("_backup");
+        let jsonc = home.join(".config").join("opencode").join("opencode.jsonc");
+
+        fs::write(
+            &jsonc,
+            r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "pg-local": {
+        "command": [
+          "bash",
+          "-lc",
+          "echo hi",
+        ],
+      },
+    },
+  },
+  "disabled_providers": [
+    "tflow",
+    "other-disabled",
+  ],
+  "provider": {
+    "tflow": {
+      "name": "tflow",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "https://tflow.example/v1",
+      },
+      "models": {
+        "deepseek-v4.1-flash": {
+          "name": "deepseek-v4.1-flash",
+        },
+      },
+    },
+  },
+}"#,
+        )
+        .unwrap();
+
+        let sw = OpenCodeSwitcher;
+        let snap = sw.read_live(&home);
+        assert!(snap.installed);
+        assert_eq!(snap.base_url.as_deref(), Some("https://tflow.example/v1"));
+
+        let captured = sw.capture_live_profile(&home).expect("capture should succeed with trailing commas");
+        assert_eq!(captured.opencode_provider_key, "tflow");
+        assert_eq!(captured.model, "deepseek-v4.1-flash");
+
+        let mut p = ProviderProfile::new(SwitchTool::OpenCode, "tflow");
+        p.opencode_provider_key = "tflow".to_string();
+        p.base_url = "https://tflow.example/v1".to_string();
+        p.api_key = "sk-test-ok".to_string();
+        p.model = "deepseek-v4.1-flash".to_string();
+        sw.apply_profile(&home, &backup, &p).unwrap();
+
+        let written_json = home.join(".config").join("opencode").join("opencode.json");
+        let cfg: Value = serde_json::from_str(&fs::read_to_string(&written_json).unwrap()).unwrap();
+        let disabled = cfg["disabled_providers"].as_array().unwrap();
+        assert!(!disabled.iter().any(|v| v.as_str() == Some("tflow")));
+        assert!(disabled.iter().any(|v| v.as_str() == Some("other-disabled")));
+        assert!(fs::read_to_string(&jsonc).unwrap().contains("\"echo hi\","));
 
         let _ = fs::remove_dir_all(&home);
     }

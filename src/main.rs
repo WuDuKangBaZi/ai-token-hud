@@ -12,6 +12,7 @@ mod session_health;
 mod watcher;
 mod cache_db;
 mod native_scanner;
+mod scanners;
 mod tray;
 mod range_stats;
 mod theme;

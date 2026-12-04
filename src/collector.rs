@@ -69,13 +69,28 @@ impl TokenRecord {
         }
     }
 
+    pub fn make_subagent_request_id(app_type: &str, raw_agent_id: &str, suffix: &str) -> String {
+        let stripped = raw_agent_id
+            .trim()
+            .strip_prefix("agent-")
+            .unwrap_or(raw_agent_id.trim());
+        let clean: String = stripped
+            .chars()
+            .map(|c| if c == '_' { '-' } else { c })
+            .collect();
+        let clean = if clean.is_empty() { "sub" } else { &clean };
+        format!("{}_agent-{}_{}", app_type, clean, suffix)
+    }
+
     pub fn is_subagent(&self) -> bool {
-        self.request_id.starts_with("claude_agent-")
+        self.request_id
+            .split_once('_')
+            .is_some_and(|(_, rest)| rest.starts_with("agent-"))
     }
 
     /// 返回缓存链所属的代理标识（主链固定为 `"main"`，子代理按 `agent-<id>` 隔离）
     pub fn agent_chain_id(&self) -> String {
-        if let Some(rest) = self.request_id.strip_prefix("claude_")
+        if let Some((_, rest)) = self.request_id.split_once('_')
             && rest.starts_with("agent-")
             && let Some((agent_id, _)) = rest.split_once('_')
             && !agent_id.is_empty()
@@ -97,6 +112,10 @@ impl TokenCollector {
             "claude".to_string()
         } else if lower.contains("antigravity") || lower == "agy" {
             "agy".to_string()
+        } else if lower.contains("gemini") {
+            "gemini".to_string()
+        } else if lower.contains("qwen") {
+            "qwen".to_string()
         } else if lower.contains("cursor") {
             "cursor".to_string()
         } else if lower.contains("aider") {
@@ -433,5 +452,52 @@ mod tests {
 
         let _ = collector.sync_native(&cfg);
         assert_eq!(collector.get_realtime_speed(), 100, "Should pick chronologically newest non-zero speed (100 T/s)");
+    }
+
+    #[test]
+    fn test_subagent_request_id_and_chain_isolation() {
+        let mk = |request_id: &str| TokenRecord {
+            request_id: request_id.to_string(),
+            session_id: "s1".to_string(),
+            app_type: "opencode".to_string(),
+            model: "claude-sonnet-4-5".to_string(),
+            reasoning_effort: String::new(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 2,
+            total_cost_usd: 0.0,
+            latency_ms: 0,
+            created_at: 1000,
+            cache_ttl_secs: None,
+        };
+
+        // 兼容历史 Claude 格式
+        let claude_sub = mk("claude_agent-a1b2_170000_120");
+        assert!(claude_sub.is_subagent());
+        assert_eq!(claude_sub.agent_chain_id(), "agent-a1b2");
+
+        // OpenCode 带下划线的 ses_xxx 清洗后不会合并成同一条链
+        let oc_id_1 = TokenRecord::make_subagent_request_id("opencode", "ses_f4cf", "msg_100");
+        let oc_id_2 = TokenRecord::make_subagent_request_id("opencode", "ses_a91b", "msg_101");
+        assert_eq!(oc_id_1, "opencode_agent-ses-f4cf_msg_100");
+        let oc_sub_1 = mk(&oc_id_1);
+        let oc_sub_2 = mk(&oc_id_2);
+        assert!(oc_sub_1.is_subagent());
+        assert_eq!(oc_sub_1.agent_chain_id(), "agent-ses-f4cf");
+        assert_eq!(oc_sub_2.agent_chain_id(), "agent-ses-a91b");
+        assert_ne!(oc_sub_1.agent_chain_id(), oc_sub_2.agent_chain_id());
+
+        // Gemini 子代理与主链隔离
+        let gem_sub = mk(&TokenRecord::make_subagent_request_id("gemini", "sub_01", "m1"));
+        assert!(gem_sub.is_subagent());
+        assert_eq!(gem_sub.agent_chain_id(), "agent-sub-01");
+        let main_rec = mk("opencode_msg_102");
+        assert!(!main_rec.is_subagent());
+        assert_eq!(main_rec.agent_chain_id(), "main");
+
+        assert_eq!(TokenCollector::normalize_app_type("Gemini-CLI"), "gemini");
+        assert_eq!(TokenCollector::normalize_app_type("qwen-code"), "qwen");
     }
 }

@@ -98,7 +98,7 @@ impl GeminiSwitcher {
         }
         joined
     }
-    fn has_gemini_cli_auth_settings(path: &Path) -> bool {
+    pub(crate) fn has_gemini_cli_auth_settings(path: &Path) -> bool {
         let Ok(raw) = fs::read_to_string(path) else {
             return false;
         };
