@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Release](https://img.shields.io/badge/Release-v0.3.0-0ea5e9?style=flat-square&logo=github)](https://github.com/WuDuKangBaZi/ai-token-hud/releases/tag/v0.3.0)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-0ea5e9?style=flat-square&logo=github)](https://github.com/WuDuKangBaZi/ai-token-hud/releases/tag/v0.4.0)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange?style=flat-square&logo=rust)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20Desktop%20%7C%20Windows%2010%2F11-blue?style=flat-square&logo=linux)
 ![GUI](https://img.shields.io/badge/GUI-eframe%20%2F%20egui-purple?style=flat-square)
@@ -14,7 +14,7 @@
 实时监控 Claude Code、Codex、Antigravity、GitHub Copilot、Gemini 等 AI 编程工具的输出流速、当天花费、周期累计与缓存命中率。  
 基于操作系统原生文件事件驱动刷新（Linux `inotify` / Windows `ReadDirectoryChangesW`），空闲时零轮询、0% CPU 占用与极低磁盘 I/O，内存自动修剪至 ~15–30 MB。
 
-[前往 GitHub Releases 下载 v0.3.0 绿色免安装版](https://github.com/WuDuKangBaZi/ai-token-hud/releases/latest)
+[前往 GitHub Releases 下载 v0.4.0 绿色免安装版](https://github.com/WuDuKangBaZi/ai-token-hud/releases/latest)
 
 </div>
 
@@ -42,7 +42,8 @@
   - **今日分布**：展示输入 / 输出 / 缓存读取占比堆叠条、Prompt 缓存省钱总额与工具消耗排行。
   - **实时请求流**：按时间倒序展示单次请求明细，Tokens 拆分为 **输入 / 输出 / 缓存创建 / 缓存命中** 四列，展示 **思考强度**（`low` / `medium` / `high` / `xhigh` / `max`），联动真实生成速率与高额消费标红提醒。
   - **渠道切换**：按已安装工具优先展示各渠道胶囊，点击即可直接切换本地 CLI 配置。
-- **本地渠道切换器（直连配置文件，无代理网关，覆盖 CLI + 桌面端 + 国产全主力）**：
+- **本地渠道切换器与共享接口中枢（Shared Keys，直连配置文件，无代理网关）**：
+  - **共享接口中枢（Shared Keys）**：按三大基础协议（OpenAI 兼容 / Anthropic / Gemini）统一维护一份 API Key 与 Base URL，支持按工具差异覆盖（模型、端点选项等）、一键同步下发至多个已安装 CLI/Desktop 工具，并支持从既有预设和本机当前配置一键同步合并。
   - 支持 **9 大主流 AI 工具**：**Claude Code**（`~/.claude/settings.json`）、**OpenAI Codex CLI / Desktop**（`~/.codex/config.toml` + `auth.json`）、**Gemini CLI**（`~/.gemini/.env` + `settings.json`）、**OpenCode CLI / Desktop**（`opencode.json` + `auth.json`）、**Qwen Code（通义千问）**（`~/.qwen/settings.json`）、**Kimi Code（月之暗面）**（`~/.kimi-code/config.toml`）、**iFlow CLI（阿里心流）**（`~/.iflow/settings.json`）、**CodeBuddy / WorkBuddy（腾讯）**（`~/.codebuddy/settings.json` + `models.json`）以及 **OpenClaw**（`~/.openclaw/openclaw.json`）。
   - **双信号零子进程安装检测**：自动扫描可执行文件与核心配置文件，**未在本机安装的工具在工作台、Flyout 与系统托盘中自动隐藏**（已有预设无损保留）。
   - 采用字段级无损合并（Codex / Kimi 基于 `toml_edit` 保留所有注释、插件/项目配置节与 ChatGPT OAuth `tokens`）与临时文件原子写入；首次修改自动备份初始配置至 `~/.ai-token-hud/switcher_backups/`，检测到 `127.0.0.1` / `localhost` 本地代理时主动预警。
@@ -51,6 +52,10 @@
 - **GitHub Releases 自动更新与无缝自替换重启**：
   - 支持启动后台自动检查（含 6 小时冷却防限流）与手动检查更新，检测到新版本后在工作台侧边栏/顶部横幅及系统托盘温和提示（支持「立即更新」、「查看说明」、「跳过此版本」）。
   - 点击「立即更新」后后台流式下载安装包、解压并校验平台可执行文件魔数（Windows `MZ` / Linux `\x7fELF`），随后自动清理/回滚保护下替换原程序、释放单实例互斥锁并无缝重启。
+- **会话健康监控与实时预警**：
+  - **上下文膨胀预警**：基于模型上下文窗口动态评估占用比例（默认 60% 预警 / 80% 高危），自动识别 `/compact` 重置与 1M/2M 窗口升级。
+  - **Prompt Cache 断层与 TTL 倒计时**：隔离主链与子代理（`agent-*`），精准归因缓存失效断层；支持 Claude 5m/1h 缓存 TTL 到期倒计时提醒。
+  - **高频烧钱 Burst 预警与 HUD 常驻遥测**：结合近期历史基线检测 5 分钟高频烧钱突发波动；HUD 横条支持常驻展示最新活跃会话上下文占比与近期每小时烧钱速率（`$/h`），并在「今日分布」中统计高单价模型与子代理花费占比。
 - **预算与异常处理**：
   - 支持 **每日预算** 与 **月度预算**（HUD 底部实时绘制进度条，≥80% 橙色预警，超支标红）及 **单次高额请求标记阈值**；过滤低于 100ms 与异常毛刺耗时，超过 60 秒无请求指示灯自动置灰。
 - **模型单价、在线目录同步与双币种汇率**：
@@ -82,9 +87,9 @@
 | 1 | **消耗全景下钻透视** | **工具 / 模型双视角下钻透视**、顶部费用份额彩带、日历同款 8 档时间筛选 + 「同步日历自定义」筛选 |
 | 5 | **项目与会话消耗排行榜** | 按项目/按会话排行、关键词过滤，精确关联 Antigravity / Copilot / Codex / Claude Code 的代码仓库路径与会话标题 |
 | 2 | **模型单价与汇率** | USD/CNY 汇率在线同步、在线模型目录同步（`models.dev` / OpenRouter）、筛选/行内修改/手动新增自定义模型 |
-| 3 | **外观与悬浮窗** | Modern Glass / Cyber OSD 预览切换、展示模式、`TOTAL` 范围、停靠位置、展开面板高度、DWM 模糊、点击穿透、全局快捷键、预算、开机自启动 |
+| 3 | **外观与悬浮窗** | Modern Glass / Cyber OSD 预览切换、展示模式、`TOTAL` 范围、停靠位置、展开面板高度、DWM 模糊、点击穿透、全局快捷键、预算与会话健康预警阈值、开机自启动 |
 | 4 | **数据源与工具** | 采集驱动策略（智能自适应 / 强制 CC Switch / 强制原生扫描）、内核监听路径状态、已安装工具探测与显隐开关 |
-| 6 | **渠道切换** | 自动检测已安装的 9 大国内外 CLI / Desktop 工具（隐藏未安装项），一键切换配置、导入 CC Switch / Codex++、国产模型快捷模板、自动获取模型与延迟测速 |
+| 6 | **渠道切换** | **共享接口中枢（Shared Keys）一键多工具下发与自动合并**；自动检测已安装的 9 大国内外 CLI / Desktop 工具（隐藏未安装项），一键切换配置、导入 CC Switch / Codex++、国产模型快捷模板、自动获取模型与延迟测速 |
 
 ---
 
@@ -202,6 +207,8 @@ build.rs                 # 编译期生成多尺寸应用图标、UAC Manifest �
 src/
 ├── main.rs            # 单实例互斥、无边框透明窗口初始化、按停靠预设定位、分层字体加载
 ├── app.rs             # 应用主状态、事件唤醒循环、窗口尺寸与位置自适应、单测冒烟套件
+├── app_async.rs       # 异步任务派发与结果回收（全量重扫、在线目录/汇率同步、测速、更新）
+├── app_switcher.rs    # 渠道切换器与共享接口中枢（Shared Keys）状态编排与批量部署
 ├── collector.rs       # 采集调度（CC Switch / 原生模式）与严格按时间序的实时速率追踪
 ├── config.rs          # 配置持久化、模型单价表与别名解析、有效成本与缓存节省计算、汇率同步
 ├── http_client.rs     # 跨平台 HTTPS 客户端（Linux ureq + rustls / Windows 原生 WinHTTP、自定义头与延迟测速）
@@ -210,6 +217,7 @@ src/
 ├── detector.rs        # 本机已安装 AI 编程工具探测
 ├── switcher/          # 本地配置文件直连渠道切换引擎（无损合并、原子写入与首次自动备份）
 │   ├── mod.rs         # SwitchTool(9 工具) / ProviderStore / 双信号零子进程安装检测
+│   ├── hub.rs         # 共享接口中枢（ApiKeyEndpoint / 三大协议映射 / 按工具差异覆盖与合并）
 │   ├── presets.rs     # DeepSeek / 智谱 GLM / Kimi / MiniMax / 阿里百炼 / 硅基流动快捷模板
 │   ├── claude.rs      # Claude Code (~/.claude/settings.json) 适配器
 │   ├── codex.rs       # OpenAI Codex CLI / Desktop (~/.codex/config.toml & auth.json) 适配器
@@ -227,6 +235,7 @@ src/
 ├── native_scanner.rs  # Claude(+subagents) / Antigravity / Codex(.zst) / Copilot 增量解析与归档
 ├── project_stats.rs   # 跨工具项目路径、Antigravity 摘要 DB 与会话标题索引、项目排行榜引擎
 ├── range_stats.rs     # 日历热力、多周期区间摘要与消耗全景下钻（RangeBreakdown）引擎、CSV/TSV 导出
+├── session_health.rs  # 会话健康引擎（上下文膨胀、Cache 断层归因与 TTL 倒计时、Burst 烧钱预警）
 ├── stats.rs           # 今日按工具/按模型切片、PeriodBaseCache 多周期模型矩阵聚合
 ├── theme.rs           # Modern Glass & Cyber OSD 视觉令牌与高光/准星表面装饰
 ├── i18n.rs            # 简体中文 / English 国际化字典与时间相对格式
@@ -242,6 +251,7 @@ src/
     ├── context_menu.rs  # HUD 右键上下文快捷菜单
     ├── analytics.rs     # 工作台：日历与趋势页、消耗全景下钻页、项目与会话排行页
     ├── pricing_page.rs  # 工作台：汇率与模型定价目录行内编辑/新增页
+    ├── switcher_hub.rs  # 工作台：共享接口中枢（Shared Keys）卡片、差异覆盖配置与多工具一键部署
     ├── switcher_page.rs # 工作台：本地渠道管理、CC Switch / Codex++ 导入、自动获取模型与延迟测速页
     └── studio.rs        # 工作台框架、侧边栏导航、外观与驱动设置页
 ```
