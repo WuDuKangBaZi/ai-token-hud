@@ -257,6 +257,7 @@ impl TokenHudApp {
             self.calendar_state.refresh(&self.collector, &self.config);
             self.refresh_breakdown();
             self.refresh_project_attribution();
+            self.refresh_efficiency();
             self.last_sync = Instant::now();
 
             let elapsed_s = res.elapsed_ms as f64 / 1000.0;

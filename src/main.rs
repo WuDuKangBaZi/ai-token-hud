@@ -15,6 +15,7 @@ mod native_scanner;
 mod scanners;
 mod tray;
 mod range_stats;
+mod efficiency;
 mod theme;
 mod autostart;
 mod win_fx;

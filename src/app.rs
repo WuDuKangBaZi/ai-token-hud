@@ -99,6 +99,15 @@ pub struct TokenHudApp {
     pub breakdown_custom_end: Option<chrono::NaiveDate>,
     pub cached_breakdown: RangeBreakdown,
 
+    // 省钱与效率诊断 + What-If 模拟器缓存
+    pub efficiency_preset: RangePreset,
+    pub efficiency_custom_start: Option<chrono::NaiveDate>,
+    pub efficiency_custom_end: Option<chrono::NaiveDate>,
+    pub cached_efficiency: crate::efficiency::EfficiencyReport,
+    pub what_if_selected_models: HashSet<String>,
+    pub what_if_target_model: String,
+    pub efficiency_only_flagged: bool,
+
     // 项目与会话级归因报告
     pub project_index: SessionProjectIndex,
     pub cached_projects: ProjectAttributionReport,
@@ -209,11 +218,13 @@ impl TokenHudApp {
         let args: Vec<String> = std::env::args().collect();
         if let Some(i) = args.iter().position(|a| a == "--settings") {
             app.show_settings_window = true;
-            app.settings_tab = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0).min(6);
+            app.settings_tab = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0).min(7);
             if app.settings_tab == 5 {
                 app.refresh_project_attribution();
             } else if app.settings_tab == 6 {
                 app.refresh_switcher_live();
+            } else if app.settings_tab == 7 {
+                app.refresh_efficiency();
             }
         }
         if args.iter().any(|a| a == "--flyout") {
@@ -353,6 +364,13 @@ impl TokenHudApp {
             breakdown_custom_start: None,
             breakdown_custom_end: None,
             cached_breakdown: RangeBreakdown::default(),
+            efficiency_preset: RangePreset::Week7Days,
+            efficiency_custom_start: None,
+            efficiency_custom_end: None,
+            cached_efficiency: crate::efficiency::EfficiencyReport::default(),
+            what_if_selected_models: HashSet::new(),
+            what_if_target_model: "claude-sonnet-4-5".to_string(),
+            efficiency_only_flagged: false,
             project_index: SessionProjectIndex::default(),
             cached_projects: ProjectAttributionReport::default(),
             project_view_sessions: false,
@@ -694,6 +712,35 @@ impl TokenHudApp {
         if self.settings_tab == 5 {
             self.refresh_project_attribution();
         }
+        if self.settings_tab == 7 {
+            self.refresh_efficiency();
+        }
+    }
+
+    pub fn refresh_efficiency(&mut self) {
+        self.cached_efficiency = crate::efficiency::EfficiencyEngine::query(
+            &self.collector,
+            &self.config,
+            &mut self.project_index,
+            self.efficiency_preset,
+            self.efficiency_custom_start,
+            self.efficiency_custom_end,
+        );
+        let valid_models: HashSet<String> = self
+            .cached_efficiency
+            .models
+            .iter()
+            .map(|m| m.model.clone())
+            .collect();
+        self.what_if_selected_models
+            .retain(|m| valid_models.contains(m));
+        if self.what_if_selected_models.is_empty() {
+            for m in &self.cached_efficiency.models {
+                if m.is_expensive {
+                    self.what_if_selected_models.insert(m.model.clone());
+                }
+            }
+        }
     }
 
     pub fn refresh_project_attribution(&mut self) {
@@ -852,6 +899,9 @@ impl TokenHudApp {
         }
         if self.show_settings_window && self.settings_tab == 5 {
             self.refresh_project_attribution();
+        }
+        if self.show_settings_window && self.settings_tab == 7 {
+            self.refresh_efficiency();
         }
     }
 
@@ -1233,10 +1283,13 @@ mod tests {
                     }
                     app.flyout_pinned = false;
                     app.cost_dropdown_open = mode == "cost";
-                    for s_tab in 0..7 {
+                    for s_tab in 0..8 {
                         app.settings_tab = s_tab;
                         app.drilldown_by_model = s_tab % 2 == 0;
                         app.project_view_sessions = s_tab % 2 == 1;
+                        if s_tab == 7 {
+                            app.refresh_efficiency();
+                        }
                         if s_tab == 6 {
                             let mut snap_claude = crate::switcher::LiveConfigSnapshot::empty(
                                 crate::switcher::SwitchTool::Claude,

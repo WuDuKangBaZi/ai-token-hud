@@ -94,6 +94,7 @@ pub fn render_studio_window(app: &mut TokenHudApp, root_ctx: &egui::Context) {
                         (0usize, Icon::Calendar, lang.tr("日历与趋势", "Calendar & Trends")),
                         (1usize, Icon::Layers, lang.tr("累计下钻透视", "Attribution")),
                         (5usize, Icon::Folder, lang.tr("项目与会话", "Projects & Sessions")),
+                        (7usize, Icon::Sparkles, lang.tr("省钱与效率诊断", "Savings & Efficiency")),
                     ] {
                         if sidebar_nav_item(ui, app.settings_tab == idx, icon, label, &t).clicked() {
                             app.settings_tab = idx;
@@ -103,6 +104,8 @@ pub fn render_studio_window(app: &mut TokenHudApp, root_ctx: &egui::Context) {
                                 app.refresh_breakdown();
                             } else if idx == 5 {
                                 app.refresh_project_attribution();
+                            } else if idx == 7 {
+                                app.refresh_efficiency();
                             }
                         }
                     }
@@ -171,6 +174,7 @@ pub fn render_studio_window(app: &mut TokenHudApp, root_ctx: &egui::Context) {
                         3 => "studio_appearance_scroll",
                         5 => "studio_projects_scroll",
                         6 => "studio_switcher_scroll",
+                        7 => "studio_efficiency_scroll",
                         _ => "studio_drivers_scroll",
                     };
 
@@ -187,6 +191,7 @@ pub fn render_studio_window(app: &mut TokenHudApp, root_ctx: &egui::Context) {
                                 3 => render_appearance_page(app, ui, root_ctx, &t),
                                 5 => crate::ui::analytics::render_projects_page(app, ui, &t),
                                 6 => crate::ui::switcher_page::render_switcher_page(app, ui, root_ctx, &t),
+                                7 => crate::ui::efficiency_page::render_efficiency_page(app, ui, &t),
                                 _ => render_drivers_page(app, ui, &t),
                             }
                         });

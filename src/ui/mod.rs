@@ -3,6 +3,7 @@ pub mod hud_bar;
 pub mod flyout;
 pub mod context_menu;
 pub mod analytics;
+pub mod efficiency_page;
 pub mod pricing_page;
 pub mod switcher_hub;
 pub mod switcher_page;
