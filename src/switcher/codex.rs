@@ -13,6 +13,104 @@ pub struct CodexSwitcher;
 
 impl CodexSwitcher {
     const MANAGED_CATALOG_FILENAME: &str = "ai-token-hud-model-catalog.json";
+    const RESERVED_PROVIDER_KEYS: &[&str] = &["openai", "ollama", "lmstudio"];
+
+    fn normalize_provider_key(raw: &str) -> String {
+        let key = sanitize_toml_key(raw);
+        if Self::RESERVED_PROVIDER_KEYS.contains(&key.as_str()) {
+            "custom".to_string()
+        } else {
+            key
+        }
+    }
+
+    fn has_official_oauth_tokens(auth_map: &Map<String, Value>) -> bool {
+        match auth_map.get("tokens") {
+            Some(Value::Object(obj)) => obj
+                .values()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            _ => false,
+        }
+    }
+
+    fn has_official_oauth_login(auth_map: &Map<String, Value>) -> bool {
+        Self::has_official_oauth_tokens(auth_map)
+            || auth_map
+                .get("auth_mode")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.eq_ignore_ascii_case("chatgpt"))
+    }
+
+    fn has_effective_official_login(doc: &DocumentMut, auth_map: &Map<String, Value>) -> bool {
+        let store = doc
+            .get("cli_auth_credentials_store")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        match store.as_deref() {
+            Some("ephemeral") => false,
+            Some("keyring") | Some("auto") => true,
+            _ => Self::has_official_oauth_login(auth_map),
+        }
+    }
+
+    fn restore_official_oauth_auth_mode(auth_map: &mut Map<String, Value>) -> bool {
+        if !Self::has_official_oauth_tokens(auth_map) {
+            return false;
+        }
+        let needs_mode = auth_map.get("auth_mode").and_then(|v| v.as_str()) != Some("chatgpt");
+        let needs_clear_key = auth_map
+            .get("OPENAI_API_KEY")
+            .is_some_and(|v| !v.is_null());
+        if needs_mode || needs_clear_key {
+            auth_map.insert("OPENAI_API_KEY".to_string(), Value::Null);
+            auth_map.insert("auth_mode".to_string(), Value::String("chatgpt".to_string()));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn table_has_env_key(tbl: &dyn toml_edit::TableLike) -> bool {
+        tbl.get("env_key")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    fn table_has_custom_header_auth(tbl: &dyn toml_edit::TableLike) -> bool {
+        let has_auth_hdr = |key: &str| {
+            tbl.get(key)
+                .and_then(|v| v.as_table_like())
+                .is_some_and(|headers| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")))
+        };
+        tbl.get("auth").is_some()
+            || tbl.get("aws").is_some()
+            || has_auth_hdr("http_headers")
+            || has_auth_hdr("env_http_headers")
+    }
+
+    fn extract_http_header_bearer(tbl: &dyn toml_edit::TableLike) -> Option<String> {
+        let headers = tbl.get("http_headers").and_then(|v| v.as_table_like())?;
+        let raw = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, v)| v.as_str())?;
+        let trimmed = raw.trim();
+        let token = if trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+        {
+            trimmed[7..].trim()
+        } else {
+            trimmed
+        };
+        if token.is_empty() {
+            None
+        } else {
+            Some(token.to_string())
+        }
+    }
 
     fn config_toml_path(home: &Path) -> PathBuf {
         home.join(".codex").join("config.toml")
@@ -250,6 +348,8 @@ impl ToolSwitcher for CodexSwitcher {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let mut bearer_token = String::new();
+        let mut header_bearer = String::new();
+        let mut has_env_key = false;
 
         if let Some(pk) = &provider_key {
             if let Some(tbl) = doc
@@ -266,29 +366,39 @@ impl ToolSwitcher for CodexSwitcher {
                 if let Some(bt) = tbl.get("experimental_bearer_token").and_then(|v| v.as_str()) {
                     bearer_token = bt.trim().to_string();
                 }
+                if let Some(hb) = Self::extract_http_header_bearer(tbl) {
+                    header_bearer = hb;
+                }
+                has_env_key = Self::table_has_env_key(tbl);
             }
         }
 
-        let auth_key = Self::read_auth_object(&paths[1])
-            .ok()
-            .and_then(|m| {
-                m.get("OPENAI_API_KEY")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-            })
+        let auth_map = Self::read_auth_object(&paths[1]).unwrap_or_default();
+        let auth_key = auth_map
+            .get("OPENAI_API_KEY")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
             .unwrap_or_default();
+        let has_official_oauth = Self::has_effective_official_login(&doc, &auth_map);
 
-        snap.has_api_key = !bearer_token.is_empty() || !auth_key.is_empty();
+        snap.has_official_oauth = has_official_oauth;
+        snap.has_api_key = !bearer_token.is_empty()
+            || !header_bearer.is_empty()
+            || has_env_key
+            || !auth_key.is_empty();
         snap.base_url = base_url;
         snap.model = model;
         snap.local_proxy_detected = snap
             .base_url
             .as_deref()
             .is_some_and(is_local_proxy_url);
-        snap.is_official = snap.base_url.is_none()
-            && provider_key.as_deref().is_none_or(|p| p == "openai");
+        snap.is_official = provider_key.as_deref().is_none_or(|p| p == "openai")
+            && (snap.base_url.is_none()
+                || (has_official_oauth && bearer_token.is_empty() && auth_key.is_empty()));
 
         snap.summary = match (&snap.base_url, &snap.model, &provider_key) {
+            (Some(u), Some(m), _) if snap.is_official => format!("Official ({}) · {}", u, m),
+            (Some(u), None, _) if snap.is_official => format!("Official ({})", u),
             (Some(u), Some(m), _) => format!("{} · {}", u, m),
             (Some(u), None, _) => u.clone(),
             (None, Some(m), Some(pk)) => format!("{} · {}", pk, m),
@@ -325,6 +435,7 @@ impl ToolSwitcher for CodexSwitcher {
             .unwrap_or_default();
         let mut wire_api = "responses".to_string();
         let mut bearer_token = String::new();
+        let mut header_bearer = String::new();
 
         if !provider_key.is_empty() {
             if let Some(tbl) = doc
@@ -345,24 +456,37 @@ impl ToolSwitcher for CodexSwitcher {
                 if let Some(bt) = tbl.get("experimental_bearer_token").and_then(|v| v.as_str()) {
                     bearer_token = bt.trim().to_string();
                 }
+                if let Some(hb) = Self::extract_http_header_bearer(tbl) {
+                    header_bearer = hb;
+                }
             }
         }
 
-        let auth_key = Self::read_auth_object(&auth_path)
-            .ok()
-            .and_then(|m| {
-                m.get("OPENAI_API_KEY")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-            })
+        let auth_map = Self::read_auth_object(&auth_path).unwrap_or_default();
+        let auth_key = auth_map
+            .get("OPENAI_API_KEY")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
             .unwrap_or_default();
+        let has_official_oauth = Self::has_effective_official_login(&doc, &auth_map);
 
-        let use_bearer = !bearer_token.is_empty();
-        let api_key = if use_bearer { bearer_token } else { auth_key };
-        let is_official = base_url.is_empty() && (provider_key.is_empty() || provider_key == "openai");
+        let (use_bearer, api_key) = if !bearer_token.is_empty() {
+            (true, bearer_token.clone())
+        } else if !header_bearer.is_empty() {
+            (true, header_bearer)
+        } else if !auth_key.is_empty() {
+            (false, auth_key.clone())
+        } else {
+            (true, String::new())
+        };
+        let is_official = (provider_key.is_empty() || provider_key == "openai")
+            && (base_url.is_empty()
+                || (has_official_oauth && bearer_token.is_empty() && auth_key.is_empty()));
 
-        let name = if is_official {
+        let name = if is_official && base_url.is_empty() {
             "Codex Official".to_string()
+        } else if is_official {
+            format!("Codex Official ({})", base_url)
         } else if !base_url.is_empty() {
             format!("Live ({})", base_url)
         } else {
@@ -397,7 +521,7 @@ impl ToolSwitcher for CodexSwitcher {
         profile.codex_provider_key = if provider_key.is_empty() {
             "custom".to_string()
         } else {
-            provider_key
+            Self::normalize_provider_key(&provider_key)
         };
         profile.codex_wire_api = wire_api;
         profile.codex_use_bearer_token = use_bearer;
@@ -420,23 +544,28 @@ impl ToolSwitcher for CodexSwitcher {
 
         if profile.is_official {
             doc.remove("model_provider");
-            doc.remove("openai_base_url");
+            if !profile.base_url.trim().is_empty() {
+                doc["openai_base_url"] = toml_edit::value(profile.base_url.trim());
+            } else {
+                doc.remove("openai_base_url");
+            }
             Self::sync_model_catalog(&mut doc, home, profile)?;
             if !profile.model.trim().is_empty() {
                 doc["model"] = toml_edit::value(profile.model.trim());
             }
 
-            // 官方模式保留已有 OAuth tokens，仅当提供明确 api_key 时写入，或清理旧 key 保留 OAuth
-            if auth_path.exists() || !profile.api_key.trim().is_empty() {
+            // 官方模式保留已有 OAuth tokens，仅当提供明确 api_key 时写入，或恢复 chatgpt OAuth 模式
+            if !profile.api_key.trim().is_empty() {
                 let mut auth_map = Self::read_auth_object(&auth_path)?;
-                if !profile.api_key.trim().is_empty() {
-                    Self::set_auth_api_key(&mut auth_map, &profile.api_key);
-                } else if auth_map.get("tokens").is_some_and(|v| !v.is_null()) {
-                    auth_map.insert("OPENAI_API_KEY".to_string(), Value::Null);
-                    auth_map.insert("auth_mode".to_string(), Value::String("chatgpt".to_string()));
-                }
+                Self::set_auth_api_key(&mut auth_map, &profile.api_key);
                 Self::write_auth_object(&auth_path, &auth_map)?;
                 modified.push(auth_path);
+            } else if auth_path.exists() {
+                let mut auth_map = Self::read_auth_object(&auth_path)?;
+                if Self::restore_official_oauth_auth_mode(&mut auth_map) {
+                    Self::write_auth_object(&auth_path, &auth_map)?;
+                    modified.push(auth_path);
+                }
             }
         } else {
             let raw_key = if profile.codex_provider_key.trim().is_empty() {
@@ -444,7 +573,7 @@ impl ToolSwitcher for CodexSwitcher {
             } else {
                 profile.codex_provider_key.trim()
             };
-            let provider_key = sanitize_toml_key(raw_key);
+            let provider_key = Self::normalize_provider_key(raw_key);
 
             doc["model_provider"] = toml_edit::value(provider_key.as_str());
             doc.remove("openai_base_url");
@@ -473,30 +602,66 @@ impl ToolSwitcher for CodexSwitcher {
                 profile.codex_wire_api.trim()
             };
 
-            if let Some(tbl) = mp_item[&provider_key].as_table_mut() {
-                tbl["name"] = toml_edit::value(provider_key.as_str());
-                tbl["wire_api"] = toml_edit::value(wire_api);
-                tbl["requires_openai_auth"] = toml_edit::value(true);
-                if !profile.base_url.trim().is_empty() {
-                    tbl["base_url"] = toml_edit::value(profile.base_url.trim());
-                } else {
-                    tbl.remove("base_url");
-                }
-                if profile.codex_use_bearer_token {
-                    if !profile.api_key.trim().is_empty() {
-                        tbl["experimental_bearer_token"] =
-                            toml_edit::value(profile.api_key.trim());
-                    }
-                } else {
-                    tbl.remove("experimental_bearer_token");
-                }
-            }
+            let mut auth_map = Self::read_auth_object(&auth_path)?;
+            let api_key = profile.api_key.trim();
 
-            if !profile.codex_use_bearer_token && !profile.api_key.trim().is_empty() {
-                let mut auth_map = Self::read_auth_object(&auth_path)?;
-                Self::set_auth_api_key(&mut auth_map, &profile.api_key);
-                Self::write_auth_object(&auth_path, &auth_map)?;
-                modified.push(auth_path);
+            if profile.codex_use_bearer_token {
+                if auth_path.exists() && Self::restore_official_oauth_auth_mode(&mut auth_map) {
+                    Self::write_auth_object(&auth_path, &auth_map)?;
+                    modified.push(auth_path);
+                }
+                let has_official_login = Self::has_effective_official_login(&doc, &auth_map);
+                let mp_item = &mut doc["model_providers"];
+
+                if let Some(tbl) = mp_item[&provider_key].as_table_mut() {
+                    tbl["name"] = toml_edit::value(provider_key.as_str());
+                    tbl["wire_api"] = toml_edit::value(wire_api);
+                    if !profile.base_url.trim().is_empty() {
+                        tbl["base_url"] = toml_edit::value(profile.base_url.trim());
+                    } else {
+                        tbl.remove("base_url");
+                    }
+                    if !api_key.is_empty() {
+                        tbl["experimental_bearer_token"] = toml_edit::value(api_key);
+                        tbl.remove("env_key");
+                        tbl["requires_openai_auth"] = toml_edit::value(has_official_login);
+                    } else {
+                        tbl.remove("experimental_bearer_token");
+                        let keep_oauth = Self::table_has_env_key(tbl)
+                            && !Self::table_has_custom_header_auth(tbl)
+                            && has_official_login;
+                        tbl["requires_openai_auth"] = toml_edit::value(keep_oauth);
+                    }
+                }
+            } else {
+                let has_official_login = Self::has_effective_official_login(&doc, &auth_map);
+                let mp_item = &mut doc["model_providers"];
+
+                if let Some(tbl) = mp_item[&provider_key].as_table_mut() {
+                    tbl["name"] = toml_edit::value(provider_key.as_str());
+                    tbl["wire_api"] = toml_edit::value(wire_api);
+                    if !profile.base_url.trim().is_empty() {
+                        tbl["base_url"] = toml_edit::value(profile.base_url.trim());
+                    } else {
+                        tbl.remove("base_url");
+                    }
+                    tbl.remove("experimental_bearer_token");
+                    if !api_key.is_empty() {
+                        tbl.remove("env_key");
+                        tbl["requires_openai_auth"] = toml_edit::value(true);
+                    } else {
+                        let keep_oauth = Self::table_has_env_key(tbl)
+                            && !Self::table_has_custom_header_auth(tbl)
+                            && has_official_login;
+                        tbl["requires_openai_auth"] = toml_edit::value(keep_oauth);
+                    }
+                }
+
+                if !api_key.is_empty() {
+                    Self::set_auth_api_key(&mut auth_map, api_key);
+                    Self::write_auth_object(&auth_path, &auth_map)?;
+                    modified.push(auth_path);
+                }
             }
         }
 
@@ -578,6 +743,7 @@ trust_level = "trusted"
         assert!(toml_after.contains(r#"[projects.'d:\code\demo']"#));
         assert!(toml_after.contains(r#"experimental_bearer_token = "sk-bearer-xyz""#));
         assert!(toml_after.contains(r#"base_url = "https://freeapi.site""#));
+        assert!(toml_after.contains("requires_openai_auth = true"));
 
         let auth_after: Value = serde_json::from_str(&fs::read_to_string(&auth_path).unwrap()).unwrap();
         assert_eq!(auth_after["tokens"]["access_token"], "oauth-access-123");
@@ -724,6 +890,213 @@ model_provider = "custom"
         let doc_official: DocumentMut = fs::read_to_string(&toml_path).unwrap().parse().unwrap();
         assert!(doc_official.get("model_catalog_json").is_none());
         assert!(!managed_catalog_path.exists());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_codex_bearer_restores_stale_apikey_auth_mode_and_reports_live_oauth() {
+        let home = temp_home("heal_oauth");
+        let backup = home.join("_backup");
+        let toml_path = home.join(".codex").join("config.toml");
+        let auth_path = home.join(".codex").join("auth.json");
+
+        fs::write(
+            &auth_path,
+            r#"{
+  "auth_mode": "apikey",
+  "OPENAI_API_KEY": "sk-stale-key",
+  "tokens": { "access_token": "oauth-xyz", "refresh_token": "ref-xyz" }
+}"#,
+        )
+        .unwrap();
+
+        let sw = CodexSwitcher;
+        let mut p = ProviderProfile::new(SwitchTool::Codex, "Relay");
+        p.base_url = "https://relay.example.com/v1".to_string();
+        p.api_key = "sk-relay-123".to_string();
+        p.model = "gpt-5.4".to_string();
+        sw.apply_profile(&home, &backup, &p).unwrap();
+
+        let doc: DocumentMut = fs::read_to_string(&toml_path).unwrap().parse().unwrap();
+        let tbl = doc["model_providers"]["custom"].as_table().unwrap();
+        assert_eq!(tbl["experimental_bearer_token"].as_str(), Some("sk-relay-123"));
+        assert_eq!(tbl["requires_openai_auth"].as_bool(), Some(true));
+
+        let auth_val: Value = serde_json::from_str(&fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(auth_val["auth_mode"], "chatgpt");
+        assert!(auth_val["OPENAI_API_KEY"].is_null());
+        assert_eq!(auth_val["tokens"]["access_token"], "oauth-xyz");
+
+        let live = sw.read_live(&home);
+        assert!(live.has_official_oauth);
+        assert!(!live.is_official);
+        assert!(live.has_api_key);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_codex_bearer_without_official_login_sets_requires_openai_auth_false() {
+        let home = temp_home("no_oauth");
+        let backup = home.join("_backup");
+        let toml_path = home.join(".codex").join("config.toml");
+        let auth_path = home.join(".codex").join("auth.json");
+
+        let sw = CodexSwitcher;
+        let mut p = ProviderProfile::new(SwitchTool::Codex, "Relay Only");
+        p.base_url = "https://relay.example.com/v1".to_string();
+        p.api_key = "sk-relay-only".to_string();
+        sw.apply_profile(&home, &backup, &p).unwrap();
+
+        assert!(!auth_path.exists());
+        let doc: DocumentMut = fs::read_to_string(&toml_path).unwrap().parse().unwrap();
+        let tbl = doc["model_providers"]["custom"].as_table().unwrap();
+        assert_eq!(tbl["experimental_bearer_token"].as_str(), Some("sk-relay-only"));
+        assert_eq!(tbl["requires_openai_auth"].as_bool(), Some(false));
+
+        let live = sw.read_live(&home);
+        assert!(!live.has_official_oauth);
+        assert!(!live.is_official);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_codex_keyless_custom_never_falls_back_to_official_oauth() {
+        let home = temp_home("keyless");
+        let backup = home.join("_backup");
+        let toml_path = home.join(".codex").join("config.toml");
+        let auth_path = home.join(".codex").join("auth.json");
+
+        fs::write(
+            &auth_path,
+            r#"{
+  "auth_mode": "chatgpt",
+  "OPENAI_API_KEY": null,
+  "tokens": { "access_token": "oauth-secret" }
+}"#,
+        )
+        .unwrap();
+
+        let sw = CodexSwitcher;
+        let mut p = ProviderProfile::new(SwitchTool::Codex, "Keyless Local");
+        p.base_url = "http://127.0.0.1:11434/v1".to_string();
+        sw.apply_profile(&home, &backup, &p).unwrap();
+
+        let doc: DocumentMut = fs::read_to_string(&toml_path).unwrap().parse().unwrap();
+        let tbl = doc["model_providers"]["custom"].as_table().unwrap();
+        assert!(tbl.get("experimental_bearer_token").is_none());
+        assert_eq!(tbl["requires_openai_auth"].as_bool(), Some(false));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_codex_normalizes_reserved_keys_and_clears_stale_env_key() {
+        let home = temp_home("reserved_key");
+        let backup = home.join("_backup");
+        let toml_path = home.join(".codex").join("config.toml");
+
+        fs::write(
+            &toml_path,
+            r#"[model_providers.custom]
+name = "custom"
+env_key = "OLD_ENV_KEY"
+"#,
+        )
+        .unwrap();
+
+        let sw = CodexSwitcher;
+        let mut p_reserved = ProviderProfile::new(SwitchTool::Codex, "Reserved Lowercase");
+        p_reserved.base_url = "https://relay.example.com/v1".to_string();
+        p_reserved.api_key = "sk-1".to_string();
+        p_reserved.codex_provider_key = "openai".to_string();
+        sw.apply_profile(&home, &backup, &p_reserved).unwrap();
+
+        let doc: DocumentMut = fs::read_to_string(&toml_path).unwrap().parse().unwrap();
+        assert_eq!(doc["model_provider"].as_str(), Some("custom"));
+        assert!(doc["model_providers"]["custom"].get("env_key").is_none());
+
+        let mut p_mixed = ProviderProfile::new(SwitchTool::Codex, "Mixed Case");
+        p_mixed.base_url = "https://relay.example.com/v1".to_string();
+        p_mixed.api_key = "sk-2".to_string();
+        p_mixed.codex_provider_key = "OpenAI".to_string();
+        sw.apply_profile(&home, &backup, &p_mixed).unwrap();
+
+        let doc2: DocumentMut = fs::read_to_string(&toml_path).unwrap().parse().unwrap();
+        assert_eq!(doc2["model_provider"].as_str(), Some("OpenAI"));
+        assert!(doc2["model_providers"].get("OpenAI").is_some());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_codex_official_with_openai_base_url_forwarding() {
+        let home = temp_home("official_fwd");
+        let backup = home.join("_backup");
+        let toml_path = home.join(".codex").join("config.toml");
+        let auth_path = home.join(".codex").join("auth.json");
+
+        fs::write(
+            &auth_path,
+            r#"{
+  "auth_mode": "chatgpt",
+  "OPENAI_API_KEY": null,
+  "tokens": { "access_token": "oauth-forward-123" }
+}"#,
+        )
+        .unwrap();
+
+        let sw = CodexSwitcher;
+        let mut official_fwd = ProviderProfile::new(SwitchTool::Codex, "Codex Official Proxy");
+        official_fwd.is_official = true;
+        official_fwd.base_url = "https://proxy.example.com/v1".to_string();
+        official_fwd.model = "gpt-5.4".to_string();
+        sw.apply_profile(&home, &backup, &official_fwd).unwrap();
+
+        let doc: DocumentMut = fs::read_to_string(&toml_path).unwrap().parse().unwrap();
+        assert!(doc.get("model_provider").is_none());
+        assert_eq!(doc["openai_base_url"].as_str(), Some("https://proxy.example.com/v1"));
+
+        let auth_val: Value = serde_json::from_str(&fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert_eq!(auth_val["auth_mode"], "chatgpt");
+        assert_eq!(auth_val["tokens"]["access_token"], "oauth-forward-123");
+
+        let live = sw.read_live(&home);
+        assert!(live.is_official);
+        assert!(live.has_official_oauth);
+        assert_eq!(live.base_url.as_deref(), Some("https://proxy.example.com/v1"));
+
+        let captured = sw.capture_live_profile(&home).unwrap();
+        assert!(captured.is_official);
+        assert_eq!(captured.base_url, "https://proxy.example.com/v1");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_codex_keyring_store_sets_requires_openai_auth_true_without_auth_json() {
+        let home = temp_home("keyring");
+        let backup = home.join("_backup");
+        let toml_path = home.join(".codex").join("config.toml");
+        let auth_path = home.join(".codex").join("auth.json");
+
+        fs::write(&toml_path, "cli_auth_credentials_store = \"keyring\"\n").unwrap();
+
+        let sw = CodexSwitcher;
+        let mut p = ProviderProfile::new(SwitchTool::Codex, "Keyring Relay");
+        p.base_url = "https://relay.example.com/v1".to_string();
+        p.api_key = "sk-keyring-1".to_string();
+        sw.apply_profile(&home, &backup, &p).unwrap();
+
+        assert!(!auth_path.exists());
+        let doc: DocumentMut = fs::read_to_string(&toml_path).unwrap().parse().unwrap();
+        assert_eq!(
+            doc["model_providers"]["custom"]["requires_openai_auth"].as_bool(),
+            Some(true)
+        );
+        assert!(sw.read_live(&home).has_official_oauth);
 
         let _ = fs::remove_dir_all(&home);
     }

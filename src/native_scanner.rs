@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, TimeZone};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -11,7 +12,7 @@ use crate::cache_db::NativeCacheDb;
 use crate::collector::TokenRecord;
 use crate::config::{HudConfig, Usage};
 
-pub(crate) const NATIVE_SCAN_REV: u32 = 4;
+pub(crate) const NATIVE_SCAN_REV: u32 = 6;
 const NATIVE_FLUSH_INTERVAL_SECS: u64 = 10;
 
 /// 单个会话文件的增量解析游标 (支持字节偏移断点续读与累计字段精确求差)
@@ -566,6 +567,7 @@ impl NativeScanner {
         self.scan_copilot_sessions(config, today_start, &mut records, &mut cursor_dirty, &mut archive_dirty);
         self.scan_opencode_sessions(config, today_start, &mut records, &mut cursor_dirty, &mut archive_dirty);
         self.scan_gemini_sessions(config, today_start, &mut records, &mut cursor_dirty, &mut archive_dirty);
+        self.scan_dsh_sessions(config, today_start, &mut records, &mut cursor_dirty, &mut archive_dirty);
 
         self.cursors_dirty |= cursor_dirty;
         self.archive_dirty |= archive_dirty;
@@ -1101,7 +1103,137 @@ impl NativeScanner {
             .unwrap_or_else(|| stripped.to_string())
     }
 
-    /// 3. 扫描 Codex 原生会话目录 (~/.codex/sessions/YYYY/MM/DD/*)
+    fn is_codex_subagent_meta(payload: &Value) -> bool {
+        if payload.get("source").and_then(|s| s.get("subagent")).is_some() {
+            return true;
+        }
+        if payload
+            .get("parent_thread_id")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+        payload
+            .get("thread_source")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| {
+                let t = s.trim();
+                !t.is_empty()
+                    && !matches!(
+                        t.to_ascii_lowercase().as_str(),
+                        "user" | "cli" | "vscode" | "desktop" | "exec"
+                    )
+            })
+    }
+
+    fn find_newest_codex_sqlite(codex_dir: &Path, prefix: &str) -> Option<PathBuf> {
+        let entries = fs::read_dir(codex_dir).ok()?;
+        let mut best: Option<(u64, u64, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix(prefix) else {
+                continue;
+            };
+            let Some(num_str) = rest.strip_suffix(".sqlite") else {
+                continue;
+            };
+            if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(ver) = num_str.parse::<u64>() else {
+                continue;
+            };
+            let mtime = path
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let replace = match &best {
+                None => true,
+                Some((best_ver, best_mtime, _)) => (ver, mtime) > (*best_ver, *best_mtime),
+            };
+            if replace {
+                best = Some((ver, mtime, path));
+            }
+        }
+        best.map(|(_, _, p)| p)
+    }
+
+    fn collect_codex_state_thread_ids(codex_dir: &Path) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let Some(state_db) = Self::find_newest_codex_sqlite(codex_dir, "state_") else {
+            return out;
+        };
+        let Ok(conn) = Connection::open_with_flags(&state_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return out;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(500));
+        let Ok(mut stmt) = conn.prepare("SELECT id FROM threads") else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            for tid in rows.flatten() {
+                let t = tid.trim();
+                if !t.is_empty() {
+                    out.insert(t.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    fn extract_log_kv<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+        let mut search_from = 0;
+        while let Some(rel) = body[search_from..].find(key) {
+            let start = search_from + rel;
+            let prev_ok = start == 0
+                || (!body.as_bytes()[start - 1].is_ascii_alphanumeric()
+                    && !matches!(body.as_bytes()[start - 1], b'_' | b'.' | b'-'));
+            if prev_ok {
+                let mut val = &body[start + key.len()..];
+                if let Some(stripped) = val.strip_prefix('"') {
+                    val = stripped;
+                }
+                let end = val
+                    .find(|c: char| c.is_whitespace() || matches!(c, '}' | ',' | '"' | ')' | ';'))
+                    .unwrap_or(val.len());
+                return Some(&val[..end]);
+            }
+            search_from = start + key.len();
+        }
+        None
+    }
+
+    fn parse_codex_turn_log_body(body: &str) -> Option<(String, String, i64)> {
+        if !body.contains("post sampling token usage") {
+            return None;
+        }
+        let model = Self::extract_log_kv(body, "model=")?.trim().to_string();
+        if model.is_empty() {
+            return None;
+        }
+        let effort = Self::extract_log_kv(body, "codex.turn.reasoning_effort=")
+            .map(crate::stats::StatsEngine::normalize_effort)
+            .unwrap_or_default();
+        let total_tokens = Self::extract_log_kv(body, "total_usage_tokens=")?
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&v| v > 0)?;
+        Some((model, effort, total_tokens))
+    }
+
+    /// 3. 扫描 Codex 原生会话目录 (~/.codex/sessions/YYYY/MM/DD/*) 及临时后台子任务 (logs_*.sqlite)
     fn scan_codex_sessions(
         &mut self,
         config: &HudConfig,
@@ -1111,28 +1243,243 @@ impl NativeScanner {
         archive_dirty: &mut bool,
     ) {
         let Some(home) = dirs::home_dir() else { return; };
-        let codex_sessions = home.join(".codex").join("sessions");
-        if !codex_sessions.exists() {
-            return;
+        let codex_dir = home.join(".codex");
+        let codex_sessions = codex_dir.join("sessions");
+        let mut persisted_thread_ids = HashSet::new();
+
+        if codex_sessions.exists() {
+            let today = Local::now().date_naive();
+            let lookback_days = if cfg!(test) { 2 } else { 90 };
+            for offset in (0..=lookback_days).rev() {
+                let d = today - chrono::Duration::days(offset);
+                let dir = codex_sessions
+                    .join(d.format("%Y").to_string())
+                    .join(d.format("%m").to_string())
+                    .join(d.format("%d").to_string());
+                if !dir.exists() {
+                    continue;
+                }
+                let Ok(files) = fs::read_dir(&dir) else { continue; };
+                for entry in files.flatten() {
+                    let path = entry.path();
+                    let ext = path.extension().and_then(|e| e.to_str());
+                    if matches!(ext, Some("jsonl") | Some("zst")) {
+                        let sid = Self::extract_codex_sid_from_path(&path);
+                        if !sid.is_empty() {
+                            persisted_thread_ids.insert(sid);
+                        }
+                    }
+                    self.scan_single_codex_file(
+                        &path,
+                        config,
+                        today_start,
+                        records,
+                        cursor_dirty,
+                        archive_dirty,
+                    );
+                }
+            }
         }
 
-        let today = Local::now().date_naive();
-        let lookback_days = if cfg!(test) { 2 } else { 90 };
-        for offset in (0..=lookback_days).rev() {
-            let d = today - chrono::Duration::days(offset);
-            let dir = codex_sessions
-                .join(d.format("%Y").to_string())
-                .join(d.format("%m").to_string())
-                .join(d.format("%d").to_string());
-            if !dir.exists() {
-                continue;
+        if codex_dir.exists() {
+            self.scan_codex_ephemeral_logs(
+                &codex_dir,
+                &persisted_thread_ids,
+                config,
+                today_start,
+                records,
+                cursor_dirty,
+                archive_dirty,
+            );
+        }
+    }
+
+    /// 扫描 Codex 临时后台子任务日志 (~/.codex/logs_*.sqlite，如 memory_stage1 的 gpt-6.1-terra 与后台 gpt-6-luna)
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_codex_ephemeral_logs(
+        &mut self,
+        codex_dir: &Path,
+        persisted_thread_ids: &HashSet<String>,
+        config: &HudConfig,
+        today_start: i64,
+        records: &mut Vec<TokenRecord>,
+        cursor_dirty: &mut bool,
+        archive_dirty: &mut bool,
+    ) {
+        let Some(logs_db) = Self::find_newest_codex_sqlite(codex_dir, "logs_") else {
+            return;
+        };
+        let Ok(main_meta) = logs_db.metadata() else {
+            return;
+        };
+        let main_mtime = main_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let wal_path = PathBuf::from(format!("{}-wal", logs_db.display()));
+        let (wal_mtime, wal_len) = wal_path
+            .metadata()
+            .ok()
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                (mt, m.len())
+            })
+            .unwrap_or((0, 0));
+
+        let mtime_sec = main_mtime.max(wal_mtime);
+        let total_len = main_meta.len().saturating_add(wal_len);
+        let db_key = logs_db.to_string_lossy().to_string();
+        let mut cursor = self.state.cursors.get(&db_key).cloned().unwrap_or_default();
+
+        let mut last_seen_id = cursor.last_msg_id.parse::<i64>().unwrap_or(0);
+        let mut max_seen_id;
+        let mut fetched_rows: Vec<(i64, i64, Option<String>, String)> = Vec::new();
+
+        {
+            let Ok(conn) = Connection::open_with_flags(&logs_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            else {
+                return;
+            };
+            let _ = conn.busy_timeout(Duration::from_millis(500));
+
+            let Ok(max_table_id) = conn.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM logs",
+                [],
+                |row| row.get::<_, i64>(0),
+            ) else {
+                return;
+            };
+
+            if last_seen_id > 0 && max_table_id == last_seen_id {
+                return;
             }
-            let Ok(files) = fs::read_dir(&dir) else { continue; };
-            for entry in files.flatten() {
-                let path = entry.path();
-                self.scan_single_codex_file(&path, config, today_start, records, cursor_dirty, archive_dirty);
+            if max_table_id < last_seen_id {
+                last_seen_id = 0;
+            }
+            max_seen_id = last_seen_id.max(max_table_id);
+
+            let lookback_days = if cfg!(test) { 2i64 } else { 90i64 };
+            let cutoff_ts = today_start.saturating_sub(lookback_days * 86400);
+
+            if last_seen_id > 0 {
+                let Ok(mut stmt) = conn.prepare(
+                    "SELECT id, ts, thread_id, feedback_log_body
+                     FROM logs
+                     WHERE id > ?1 AND target = 'codex_core::session::turn'
+                     ORDER BY id ASC",
+                ) else {
+                    return;
+                };
+                if let Ok(rows) = stmt.query_map([last_seen_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                }) {
+                    for r in rows.flatten() {
+                        fetched_rows.push(r);
+                    }
+                }
+            } else {
+                let Ok(mut stmt) = conn.prepare(
+                    "SELECT id, ts, thread_id, feedback_log_body
+                     FROM logs
+                     WHERE ts >= ?1 AND target = 'codex_core::session::turn'
+                     ORDER BY id ASC",
+                ) else {
+                    return;
+                };
+                if let Ok(rows) = stmt.query_map([cutoff_ts], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                }) {
+                    for r in rows.flatten() {
+                        fetched_rows.push(r);
+                    }
+                }
             }
         }
+
+        if !fetched_rows.is_empty() {
+            let mut all_persisted = Self::collect_codex_state_thread_ids(codex_dir);
+            all_persisted.extend(persisted_thread_ids.iter().cloned());
+
+            for (row_id, ts, thread_id_opt, body) in fetched_rows {
+                max_seen_id = max_seen_id.max(row_id);
+                let tid = thread_id_opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        Self::extract_log_kv(&body, "thread_id=")
+                            .or_else(|| Self::extract_log_kv(&body, "thread.id="))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                if tid.is_empty() || all_persisted.contains(&tid) {
+                    continue;
+                }
+                let Some((model, effort, total_tokens)) = Self::parse_codex_turn_log_body(&body)
+                else {
+                    continue;
+                };
+
+                let cost = config.get_model_price(&model).cost(Usage {
+                    input: total_tokens,
+                    output: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                });
+
+                self.push_record_or_archive(
+                    TokenRecord {
+                        request_id: TokenRecord::make_subagent_request_id(
+                            "codex",
+                            &tid,
+                            &format!("log_{}", row_id),
+                        ),
+                        session_id: tid,
+                        app_type: "codex".to_string(),
+                        model,
+                        reasoning_effort: effort,
+                        input_tokens: total_tokens,
+                        output_tokens: 0,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
+                        total_tokens,
+                        total_cost_usd: cost,
+                        latency_ms: 0,
+                        created_at: ts,
+                        cache_ttl_secs: None,
+                    },
+                    today_start,
+                    records,
+                    archive_dirty,
+                );
+            }
+        }
+
+        cursor.last_modified_sec = mtime_sec;
+        cursor.last_byte_offset = total_len;
+        cursor.last_msg_id = max_seen_id.to_string();
+        self.dirty_cursor_keys.insert(db_key.clone());
+        self.state.cursors.insert(db_key, cursor);
+        *cursor_dirty = true;
     }
 
     /// 扫描单个 Codex 会话文件（支持增量字节 seek + payload 嵌套字段 + 精确分项差值计价）
@@ -1169,6 +1516,7 @@ impl NativeScanner {
         if meta.len() < cursor.last_byte_offset {
             cursor.last_byte_offset = 0;
             cursor.last_effort.clear();
+            cursor.last_msg_id.clear();
             cursor.last_total_input = 0;
             cursor.last_total_output = 0;
             cursor.last_total_cache_read = 0;
@@ -1189,6 +1537,12 @@ impl NativeScanner {
         } else {
             Self::extract_codex_sid_from_path(path)
         };
+        let mut subagent_id: Option<String> = cursor
+            .last_msg_id
+            .strip_prefix("subagent:")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let mut cursor_last_msg_id = cursor.last_msg_id.clone();
 
         let mut prev_in = cursor.last_total_input;
         let mut prev_out = cursor.last_total_output;
@@ -1197,6 +1551,8 @@ impl NativeScanner {
         let mut turn_start_ms = cursor.last_turn_start_ms;
         let mut agent_done_ms = cursor.last_agent_done_ms;
         let mut current_offset = cursor.last_byte_offset;
+        let mut seen_compacted_preamble = false;
+        let mut seen_turn_activity = false;
 
         let Ok(mut file) = File::open(path) else { return; };
 
@@ -1209,6 +1565,7 @@ impl NativeScanner {
 
             if let Some(m) = payload
                 .get("model")
+                .or_else(|| payload.get("thread_settings").and_then(|ts| ts.get("model")))
                 .or_else(|| v.get("model"))
                 .or_else(|| v.get("turn_context").and_then(|tc| tc.get("model")))
                 .and_then(|s| s.as_str())
@@ -1239,11 +1596,39 @@ impl NativeScanner {
             if top_type == "session_meta" {
                 if let Some(sid) = payload
                     .get("session_id")
+                    .or_else(|| payload.get("parent_thread_id"))
                     .or_else(|| payload.get("id"))
                     .and_then(|s| s.as_str())
                 {
                     current_sid = sid.to_string();
                 }
+                if Self::is_codex_subagent_meta(payload) {
+                    let own_tid = payload
+                        .get("id")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| Self::extract_codex_sid_from_path(path));
+                    subagent_id = Some(own_tid.clone());
+                    cursor_last_msg_id = format!("subagent:{}", own_tid);
+                }
+            }
+
+            if top_type == "compacted"
+                && prev_in == 0
+                && prev_out == 0
+                && prev_cr == 0
+                && prev_cw == 0
+                && !seen_turn_activity
+            {
+                seen_compacted_preamble = true;
+            } else if sub_type == "task_started"
+                || top_type == "response_item"
+                || top_type == "token_usage_record"
+            {
+                seen_turn_activity = true;
+                seen_compacted_preamble = false;
             }
 
             // 更新推理起始与结束时间锚点（忽略 function_call_output，用 function_call/message/AgentMessage 作为生成完成时刻）
@@ -1284,10 +1669,60 @@ impl NativeScanner {
                         .and_then(|n| n.as_i64())
                         .unwrap_or(0);
 
-                    let d_raw_in = (raw_in - prev_in).max(0);
-                    let d_out = (out - prev_out).max(0);
-                    let d_cr = (cr - prev_cr).max(0);
-                    let d_cw = (cw - prev_cw).max(0);
+                    let d_raw_in;
+                    let d_out;
+                    let d_cr;
+                    let d_cw;
+                    let is_first_usage = prev_in == 0 && prev_out == 0 && prev_cr == 0 && prev_cw == 0;
+
+                    if is_first_usage && seen_compacted_preamble {
+                        prev_in = prev_in.max(raw_in);
+                        prev_out = prev_out.max(out);
+                        prev_cr = prev_cr.max(cr);
+                        prev_cw = prev_cw.max(cw);
+                        seen_compacted_preamble = false;
+                        return;
+                    }
+
+                    if is_first_usage {
+                        if let Some(last_usage) = info.and_then(|i| i.get("last_token_usage")) {
+                            let l_in = last_usage.get("input_tokens").and_then(|n| n.as_i64()).unwrap_or(0).max(0);
+                            let l_out = last_usage.get("output_tokens").and_then(|n| n.as_i64()).unwrap_or(0).max(0);
+                            let l_cr = last_usage
+                                .get("cached_input_tokens")
+                                .or_else(|| last_usage.get("cache_read_input_tokens"))
+                                .and_then(|n| n.as_i64())
+                                .unwrap_or(0)
+                                .max(0);
+                            let l_cw = last_usage
+                                .get("cache_write_input_tokens")
+                                .or_else(|| last_usage.get("cache_creation_input_tokens"))
+                                .and_then(|n| n.as_i64())
+                                .unwrap_or(0)
+                                .max(0);
+                            if raw_in > l_in || out > l_out || cr > l_cr || cw > l_cw {
+                                d_raw_in = l_in;
+                                d_out = l_out;
+                                d_cr = l_cr;
+                                d_cw = l_cw;
+                            } else {
+                                d_raw_in = (raw_in - prev_in).max(0);
+                                d_out = (out - prev_out).max(0);
+                                d_cr = (cr - prev_cr).max(0);
+                                d_cw = (cw - prev_cw).max(0);
+                            }
+                        } else {
+                            d_raw_in = (raw_in - prev_in).max(0);
+                            d_out = (out - prev_out).max(0);
+                            d_cr = (cr - prev_cr).max(0);
+                            d_cw = (cw - prev_cw).max(0);
+                        }
+                    } else {
+                        d_raw_in = (raw_in - prev_in).max(0);
+                        d_out = (out - prev_out).max(0);
+                        d_cr = (cr - prev_cr).max(0);
+                        d_cw = (cw - prev_cw).max(0);
+                    }
 
                     prev_in = prev_in.max(raw_in);
                     prev_out = prev_out.max(out);
@@ -1321,9 +1756,19 @@ impl NativeScanner {
                             crate::stats::StatsEngine::extract_effort_from_model(&current_model)
                         };
 
+                        let request_id = if let Some(ref agent_id) = subagent_id {
+                            TokenRecord::make_subagent_request_id(
+                                "codex",
+                                agent_id,
+                                &format!("{}_{}", ts, line_tag),
+                            )
+                        } else {
+                            format!("codex_{}_{}", ts, line_tag)
+                        };
+
                         scanner.push_record_or_archive(
                             TokenRecord {
-                                request_id: format!("codex_{}_{}", ts, line_tag),
+                                request_id,
                                 session_id: current_sid.clone(),
                                 app_type: "codex".to_string(),
                                 model: current_model.clone(),
@@ -1376,6 +1821,7 @@ impl NativeScanner {
         cursor.last_model = current_model;
         cursor.last_effort = current_effort;
         cursor.last_session_id = current_sid;
+        cursor.last_msg_id = cursor_last_msg_id;
         cursor.last_total_input = prev_in;
         cursor.last_total_output = prev_out;
         cursor.last_total_cache_read = prev_cr;
@@ -2051,6 +2497,316 @@ mod tests {
         assert_eq!(recs[0].cache_ttl_secs, Some(300));
         assert_eq!(recs[1].cache_ttl_secs, Some(3600));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_codex_segmented_rollover_uses_last_token_usage_on_first_event() {
+        let dir = std::env::temp_dir().join(format!("ai_token_hud_codex_seg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let file = dir.join("rollout-2026-12-07T13-15-11-sess1_seg2.jsonl");
+        fs::write(
+            &file,
+            concat!(
+                r#"{"timestamp":"2026-12-07T05:15:11.590Z","type":"session_meta","payload":{"id":"sess-seg","cwd":"D:/Code/Demo"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T05:15:11.782Z","type":"event_msg","payload":{"type":"task_started"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T05:15:12.817Z","type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"high"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T05:15:41.725Z","type":"response_item","payload":{"type":"message"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T05:15:43.245Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":19602648,"cached_input_tokens":12826792,"cache_write_input_tokens":163004,"output_tokens":69229},"last_token_usage":{"input_tokens":37490,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":651}}}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T05:15:44.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":19602648,"cached_input_tokens":12826792,"cache_write_input_tokens":163004,"output_tokens":69229},"last_token_usage":{"input_tokens":37490,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":651}}}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T05:16:00.000Z","type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"high"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T05:16:40.000Z","type":"response_item","payload":{"type":"message"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T05:16:41.537Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":19644927,"cached_input_tokens":12862563,"cache_write_input_tokens":163004,"output_tokens":69847},"last_token_usage":{"input_tokens":42279,"cached_input_tokens":35771,"cache_write_input_tokens":0,"output_tokens":618}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+
+        let cfg = HudConfig::default();
+        let mut scanner = NativeScanner::new_ephemeral();
+        let mut recs = Vec::new();
+        let mut cd = false;
+        let mut ad = false;
+        scanner.scan_single_codex_file(&file, &cfg, 0, &mut recs, &mut cd, &mut ad);
+
+        assert_eq!(recs.len(), 2, "重复的 token_count 应去重，仅产出 2 条有效回合");
+        assert_eq!(recs[0].input_tokens, 37_490);
+        assert_eq!(recs[0].output_tokens, 651);
+        assert_eq!(recs[0].cache_read_tokens, 0);
+        assert_eq!(recs[0].cache_creation_tokens, 0);
+
+        assert_eq!(recs[1].input_tokens, 6_508);
+        assert_eq!(recs[1].cache_read_tokens, 35_771);
+        assert_eq!(recs[1].cache_creation_tokens, 0);
+        assert_eq!(recs[1].output_tokens, 618);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_codex_segmented_rollover_zero_last_token_usage_skips_spike() {
+        let dir = std::env::temp_dir().join(format!("ai_token_hud_codex_seg_zero_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let file = dir.join("rollout-2026-12-04T10-20-17-sess2_seg2.jsonl");
+        fs::write(
+            &file,
+            concat!(
+                r#"{"timestamp":"2026-12-04T02:20:17.445Z","type":"session_meta","payload":{"id":"sess-zero"}}"#, "\n",
+                r#"{"timestamp":"2026-12-04T02:20:17.698Z","type":"event_msg","payload":{"type":"task_started"}}"#, "\n",
+                r#"{"timestamp":"2026-12-04T02:20:18.723Z","type":"turn_context","payload":{"model":"gpt-6.1-sol"}}"#, "\n",
+                r#"{"timestamp":"2026-12-04T02:20:23.308Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":182972275,"cached_input_tokens":158533670,"cache_write_input_tokens":0,"output_tokens":1490251},"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":0}}}}"#, "\n",
+                r#"{"timestamp":"2026-12-04T02:20:24.498Z","type":"turn_context","payload":{"model":"gpt-6.1-sol"}}"#, "\n",
+                r#"{"timestamp":"2026-12-04T02:20:30.000Z","type":"response_item","payload":{"type":"message"}}"#, "\n",
+                r#"{"timestamp":"2026-12-04T02:20:31.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":182975275,"cached_input_tokens":158535670,"cache_write_input_tokens":0,"output_tokens":1490351},"last_token_usage":{"input_tokens":3000,"cached_input_tokens":2000,"cache_write_input_tokens":0,"output_tokens":100}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+
+        let cfg = HudConfig::default();
+        let mut scanner = NativeScanner::new_ephemeral();
+        let mut recs = Vec::new();
+        let mut cd = false;
+        let mut ad = false;
+        scanner.scan_single_codex_file(&file, &cfg, 0, &mut recs, &mut cd, &mut ad);
+
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].input_tokens, 1000);
+        assert_eq!(recs[0].cache_read_tokens, 2000);
+        assert_eq!(recs[0].output_tokens, 100);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_codex_compacted_preamble_baseline_not_double_counted() {
+        let dir = std::env::temp_dir().join(format!("ai_token_hud_codex_compacted_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let file = dir.join("rollout-2026-12-07T11-55-23-compacted.jsonl");
+        fs::write(
+            &file,
+            concat!(
+                r#"{"timestamp":"2026-12-07T03:55:23.218Z","type":"session_meta","payload":{"id":"sess-comp"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T03:55:23.218Z","type":"compacted","payload":{"message":"summary"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T03:55:23.219Z","type":"world_state","payload":{}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T03:55:23.219Z","type":"turn_context","payload":{"model":"gpt-6.1-sol"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T03:55:23.219Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":172568,"cached_input_tokens":26026,"cache_write_input_tokens":0,"output_tokens":372},"last_token_usage":{"input_tokens":172568,"cached_input_tokens":26026,"cache_write_input_tokens":0,"output_tokens":372}}}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T03:55:23.244Z","type":"event_msg","payload":{"type":"task_started"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T03:55:23.249Z","type":"turn_context","payload":{"model":"gpt-6.1-sol"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T03:55:49.263Z","type":"response_item","payload":{"type":"message"}}"#, "\n",
+                r#"{"timestamp":"2026-12-07T03:55:49.564Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":227261,"cached_input_tokens":26026,"cache_write_input_tokens":0,"output_tokens":452},"last_token_usage":{"input_tokens":54693,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":80}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+
+        let cfg = HudConfig::default();
+        let mut scanner = NativeScanner::new_ephemeral();
+        let mut recs = Vec::new();
+        let mut cd = false;
+        let mut ad = false;
+        scanner.scan_single_codex_file(&file, &cfg, 0, &mut recs, &mut cd, &mut ad);
+
+        assert_eq!(recs.len(), 1, "compacted 前导基线快照不应重复记账");
+        assert_eq!(recs[0].input_tokens, 54_693);
+        assert_eq!(recs[0].cache_read_tokens, 0);
+        assert_eq!(recs[0].output_tokens, 80);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_codex_subagent_rollout_tagging_and_incremental_persistence() {
+        let dir = std::env::temp_dir().join(format!("ai_token_hud_codex_sub_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let parent_id = "01a274de-474e-7b51-b8fb-82e172574881";
+        let sub_id = "01a27795-098a-7200-b098-d1101f9c1043";
+        let file = dir.join(format!("rollout-2026-12-15T10-43-05-{}.jsonl", sub_id));
+        let meta_line = format!(
+            r#"{{"timestamp":"2026-12-15T02:43:06.082Z","type":"session_meta","payload":{{"session_id":"{}","id":"{}","parent_thread_id":"{}","source":{{"subagent":{{"other":"guardian"}}}},"thread_source":"guardian_review"}}}}"#,
+            parent_id, sub_id, parent_id
+        );
+        fs::write(
+            &file,
+            format!(
+                "{}\n{}\n{}\n",
+                meta_line,
+                r#"{"timestamp":"2026-12-15T02:43:06.093Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-5.6-luna"}}}"#,
+                r#"{"timestamp":"2026-12-15T02:43:13.966Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":37840,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":90},"last_token_usage":{"input_tokens":37840,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":90}}}}"#,
+            ),
+        )
+        .unwrap();
+
+        let cfg = HudConfig::default();
+        let mut scanner = NativeScanner::new_ephemeral();
+        let mut recs = Vec::new();
+        let mut cd = false;
+        let mut ad = false;
+        scanner.scan_single_codex_file(&file, &cfg, 0, &mut recs, &mut cd, &mut ad);
+
+        assert_eq!(recs.len(), 1);
+        assert!(recs[0].is_subagent(), "guardian_review 应标记为子代理");
+        assert_eq!(recs[0].session_id, parent_id);
+        assert_eq!(recs[0].model, "gpt-5.6-luna");
+
+        // 增量追加第二条 token_count，无需重读 session_meta 仍应保持 is_subagent()
+        let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        use std::io::Write;
+        writeln!(
+            f,
+            r#"{{"timestamp":"2026-12-15T02:46:22.617Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":47400,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":197}},"last_token_usage":{{"input_tokens":9560,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":107}}}}}}}}"#
+        )
+        .unwrap();
+        drop(f);
+
+        let mut recs2 = Vec::new();
+        scanner.scan_single_codex_file(&file, &cfg, 0, &mut recs2, &mut cd, &mut ad);
+        assert_eq!(recs2.len(), 1);
+        assert!(recs2[0].is_subagent(), "增量扫描必须从 cursor.last_msg_id 延续子代理标记");
+        assert_eq!(recs2[0].session_id, parent_id);
+        assert_eq!(recs2[0].model, "gpt-5.6-luna");
+        assert_eq!(recs2[0].input_tokens, 9_560);
+        assert_eq!(recs2[0].output_tokens, 107);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_codex_ephemeral_logs_sqlite_dedup_and_incremental() {
+        let dir = std::env::temp_dir().join(format!("ai_token_hud_codex_ephem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let state_db = dir.join("state_5.sqlite");
+        {
+            let conn = Connection::open(&state_db).unwrap();
+            conn.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY);").unwrap();
+            conn.execute("INSERT INTO threads (id) VALUES (?1)", ["persisted-in-state"]).unwrap();
+        }
+
+        let now = Local::now().timestamp();
+        let logs_db = dir.join("logs_2.sqlite");
+        let _keep_open = Connection::open(&logs_db).unwrap();
+        _keep_open.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        {
+            let conn = Connection::open(&logs_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    target TEXT,
+                    feedback_log_body TEXT,
+                    thread_id TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO logs (ts, target, thread_id, feedback_log_body) VALUES (?1, ?2, ?3, ?4)",
+                (
+                    now - 30,
+                    "codex_core::session::turn",
+                    "persisted-in-state",
+                    "turn{model=gpt-6.3-astra codex.turn.reasoning_effort=medium}: post sampling token usage total_usage_tokens=168103",
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO logs (ts, target, thread_id, feedback_log_body) VALUES (?1, ?2, ?3, ?4)",
+                (
+                    now - 25,
+                    "codex_core::session::turn",
+                    "persisted-in-rollout",
+                    "turn{model=gpt-5.6-luna codex.turn.reasoning_effort=low}: post sampling token usage total_usage_tokens=37930",
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO logs (ts, target, thread_id, feedback_log_body) VALUES (?1, ?2, ?3, ?4)",
+                (
+                    now - 20,
+                    "codex_core::session::turn",
+                    "ephem-terra-1",
+                    "turn{review_model=unset model=gpt-6.1-terra codex.turn.reasoning_effort=medium}: post sampling token usage total_usage_tokens=28365",
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO logs (ts, target, thread_id, feedback_log_body) VALUES (?1, ?2, ?3, ?4)",
+                (
+                    now - 15,
+                    "codex_core::session::turn",
+                    "ephem-luna-1",
+                    "turn{model=gpt-6-luna codex.turn.reasoning_effort=low}: post sampling token usage total_usage_tokens=26245",
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO logs (ts, target, thread_id, feedback_log_body) VALUES (?1, ?2, ?3, ?4)",
+                (
+                    now - 10,
+                    "codex_core::stream_events_utils",
+                    "ephem-terra-1",
+                    "non turn line should be ignored",
+                ),
+            )
+            .unwrap();
+        }
+
+        let mut persisted_set = HashSet::new();
+        persisted_set.insert("persisted-in-rollout".to_string());
+
+        let cfg = HudConfig::default();
+        let mut scanner = NativeScanner::new_ephemeral();
+        let mut recs = Vec::new();
+        let mut cd = false;
+        let mut ad = false;
+        scanner.scan_codex_ephemeral_logs(&dir, &persisted_set, &cfg, 0, &mut recs, &mut cd, &mut ad);
+
+        assert_eq!(recs.len(), 2, "应只提取 2 条未落盘的临时子任务，跳过已持久化会话");
+        assert_eq!(recs[0].model, "gpt-6.1-terra");
+        assert_eq!(recs[0].reasoning_effort, "medium");
+        assert_eq!(recs[0].total_tokens, 28_365);
+        assert!(recs[0].is_subagent());
+        assert!(recs[0].total_cost_usd > 0.0);
+
+        assert_eq!(recs[1].model, "gpt-6-luna");
+        assert_eq!(recs[1].reasoning_effort, "low");
+        assert_eq!(recs[1].total_tokens, 26_245);
+        assert!(recs[1].is_subagent());
+
+        // 未变更再次扫描应不重复产出
+        let mut recs_noop = Vec::new();
+        scanner.scan_codex_ephemeral_logs(&dir, &persisted_set, &cfg, 0, &mut recs_noop, &mut cd, &mut ad);
+        assert!(recs_noop.is_empty());
+
+        // 追加 1 条新 terra 回合，应仅增量产出 1 条
+        {
+            let conn = Connection::open(&logs_db).unwrap();
+            conn.execute(
+                "INSERT INTO logs (ts, target, thread_id, feedback_log_body) VALUES (?1, ?2, ?3, ?4)",
+                (
+                    now - 5,
+                    "codex_core::session::turn",
+                    "ephem-terra-1",
+                    "turn{model=gpt-6.1-terra codex.turn.reasoning_effort=medium}: post sampling token usage total_usage_tokens=74845 padding_for_size_change_1234567890",
+                ),
+            )
+            .unwrap();
+        }
+
+        let mut recs_inc = Vec::new();
+        scanner.scan_codex_ephemeral_logs(&dir, &persisted_set, &cfg, 0, &mut recs_inc, &mut cd, &mut ad);
+        assert_eq!(recs_inc.len(), 1);
+        assert_eq!(recs_inc[0].model, "gpt-6.1-terra");
+        assert_eq!(recs_inc[0].total_tokens, 74_845);
+        assert!(recs_inc[0].is_subagent());
+
+        drop(_keep_open);
         let _ = fs::remove_dir_all(&dir);
     }
 }

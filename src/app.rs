@@ -178,6 +178,16 @@ pub struct TokenHudApp {
         std::sync::mpsc::Sender<(ModelsFetchTarget, Result<Vec<String>, String>)>,
     pub models_fetch_rx:
         std::sync::mpsc::Receiver<(ModelsFetchTarget, Result<Vec<String>, String>)>,
+    pub switcher_api_test_results: HashMap<String, crate::switcher::ApiTestOutcome>,
+    pub switcher_api_testing_ids: HashSet<String>,
+    pub api_test_tx: std::sync::mpsc::Sender<(
+        crate::app_switcher::ApiTestTarget,
+        crate::switcher::ApiTestOutcome,
+    )>,
+    pub api_test_rx: std::sync::mpsc::Receiver<(
+        crate::app_switcher::ApiTestTarget,
+        crate::switcher::ApiTestOutcome,
+    )>,
     pub switcher_editor: SwitcherEditorState,
     pub endpoint_editor: EndpointEditorState,
 
@@ -291,6 +301,7 @@ impl TokenHudApp {
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         let (balance_tx, balance_rx) = std::sync::mpsc::channel();
         let (models_fetch_tx, models_fetch_rx) = std::sync::mpsc::channel();
+        let (api_test_tx, api_test_rx) = std::sync::mpsc::channel();
         let (update_tx, update_rx) = std::sync::mpsc::channel();
         let mut calendar_state = crate::range_stats::CalendarViewerState::new();
         calendar_state.refresh(&collector, &config);
@@ -429,6 +440,10 @@ impl TokenHudApp {
             balance_rx,
             models_fetch_tx,
             models_fetch_rx,
+            switcher_api_test_results: HashMap::new(),
+            switcher_api_testing_ids: HashSet::new(),
+            api_test_tx,
+            api_test_rx,
             switcher_editor: SwitcherEditorState::default(),
             endpoint_editor: EndpointEditorState::default(),
             update_state: crate::updater::UpdateState::Idle,
@@ -1334,7 +1349,66 @@ mod tests {
                             ];
                             let _ = ctx.run(Default::default(), |ctx| app.ui(ctx));
 
+                            let mut ep_resp = crate::switcher::ApiKeyEndpoint::new(
+                                "Smoke Responses",
+                                crate::switcher::ApiProtocol::OpenAiResponses,
+                            );
+                            ep_resp.base_url = "https://resp.example.com/v1".to_string();
+                            ep_resp.api_key = "sk-resp-smoke".to_string();
+                            ep_resp.default_model = "gpt-5.4".to_string();
+                            ep_resp.target_tools = vec![
+                                crate::switcher::SwitchTool::Codex,
+                                crate::switcher::SwitchTool::OpenCode,
+                                crate::switcher::SwitchTool::Qwen,
+                                crate::switcher::SwitchTool::Kimi,
+                                crate::switcher::SwitchTool::OpenClaw,
+                            ];
+                            app.provider_store.sync_endpoint(ep_resp.clone());
+                            app.switcher_api_test_results.insert(
+                                ep_resp.id.clone(),
+                                crate::switcher::ApiTestOutcome {
+                                    ok: true,
+                                    status: Some(200),
+                                    elapsed_ms: 312,
+                                    endpoint_url: "https://resp.example.com/v1/responses".to_string(),
+                                    protocol: crate::switcher::ApiTestProtocol::OpenAiResponses,
+                                    reply_preview: "你好！有什么我可以帮你的？".to_string(),
+                                    error: None,
+                                },
+                            );
+                            app.open_endpoint_editor_edit(&ep_resp, Some(crate::switcher::SwitchTool::Qwen));
+                            app.endpoint_editor.show_overrides = true;
+                            app.endpoint_editor.api_test_result = Some(crate::switcher::ApiTestOutcome {
+                                ok: false,
+                                status: Some(400),
+                                elapsed_ms: 145,
+                                endpoint_url: "https://resp.example.com/v1/chat/completions".to_string(),
+                                protocol: crate::switcher::ApiTestProtocol::OpenAiChat,
+                                reply_preview: String::new(),
+                                error: Some("本站已停用 /v1/chat/completions 接口".to_string()),
+                            });
+                            let _ = ctx.run(Default::default(), |ctx| app.ui(ctx));
+
                             app.switcher_hub_mode = false;
+                            app.endpoint_editor.open = false;
+
+                            for tool in [
+                                crate::switcher::SwitchTool::OpenCode,
+                                crate::switcher::SwitchTool::Qwen,
+                            ] {
+                                let mut snap_t = crate::switcher::LiveConfigSnapshot::empty(
+                                    tool,
+                                    true,
+                                    Vec::new(),
+                                );
+                                snap_t.summary = "Smoke Tool".to_string();
+                                app.switcher_live_cache.insert(tool.id().to_string(), snap_t);
+                                app.switcher_selected_tool = tool;
+                                app.switcher_editor.open = true;
+                                app.switcher_editor.is_official = false;
+                                let _ = ctx.run(Default::default(), |ctx| app.ui(ctx));
+                            }
+
                             app.switcher_selected_tool = crate::switcher::SwitchTool::Claude;
                             app.endpoint_editor.open = false;
 

@@ -403,6 +403,23 @@ impl TokenHudApp {
             }
         }
 
+        while let Ok((target, outcome)) = self.api_test_rx.try_recv() {
+            match target {
+                crate::app_switcher::ApiTestTarget::Card(id) => {
+                    self.switcher_api_testing_ids.remove(&id);
+                    self.switcher_api_test_results.insert(id, outcome);
+                }
+                crate::app_switcher::ApiTestTarget::EndpointEditor => {
+                    self.endpoint_editor.is_testing_api = false;
+                    self.endpoint_editor.api_test_result = Some(outcome);
+                }
+                crate::app_switcher::ApiTestTarget::ProfileEditor => {
+                    self.switcher_editor.is_testing_api = false;
+                    self.switcher_editor.api_test_result = Some(outcome);
+                }
+            }
+        }
+
         let mut restart_target: Option<PathBuf> = None;
         while let Ok(ev) = self.update_rx.try_recv() {
             match ev {

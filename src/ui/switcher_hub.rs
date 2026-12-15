@@ -177,6 +177,7 @@ pub fn render_hub_view(
     let mut edit_req: Option<(ApiKeyEndpoint, Option<SwitchTool>)> = None;
     let mut delete_req: Option<String> = None;
     let mut probe_req: Option<(String, String)> = None;
+    let mut api_test_req: Option<ApiKeyEndpoint> = None;
 
     for ep in &endpoints {
         render_endpoint_card(
@@ -191,6 +192,7 @@ pub fn render_hub_view(
             &mut edit_req,
             &mut delete_req,
             &mut probe_req,
+            &mut api_test_req,
         );
         ui.add_space(6.0);
     }
@@ -223,6 +225,9 @@ pub fn render_hub_view(
     if let Some((ep_id, url)) = probe_req {
         app.trigger_provider_probe(ep_id, url, root_ctx);
     }
+    if let Some(ep) = api_test_req {
+        app.trigger_endpoint_card_api_test(&ep, root_ctx);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -238,6 +243,7 @@ fn render_endpoint_card(
     edit_req: &mut Option<(ApiKeyEndpoint, Option<SwitchTool>)>,
     delete_req: &mut Option<String>,
     probe_req: &mut Option<(String, String)>,
+    api_test_req: &mut Option<ApiKeyEndpoint>,
 ) {
     let lang = app.config.lang();
     let active_count = ep
@@ -322,6 +328,34 @@ fn render_endpoint_card(
                     }
 
                     if !ep.base_url.trim().is_empty() {
+                        let testing_api = app.switcher_api_testing_ids.contains(&ep.id);
+                        let test_lbl = if testing_api {
+                            lang.tr("测试中...", "Testing...")
+                        } else {
+                            lang.tr("测试", "Test")
+                        };
+                        if !testing_api
+                            && icons::action_button(
+                                ui,
+                                Icon::Sparkles,
+                                test_lbl,
+                                t.purple,
+                                t.input_bg,
+                                t.row_hover,
+                                t.border_subtle,
+                                t.control_rounding,
+                            )
+                            .on_hover_text(lang.tr(
+                                "发送「你好」测试当前共享接口协议与默认模型是否可用",
+                                "Send \"你好\" to test this shared endpoint's protocol and default model",
+                            ))
+                            .clicked()
+                        {
+                            *api_test_req = Some(ep.clone());
+                        } else if testing_api {
+                            pill_badge(ui, test_lbl, t.purple, t);
+                        }
+
                         let probing = app.switcher_probing_ids.contains(&ep.id);
                         let ping_lbl = if probing {
                             lang.tr("测速中...", "Testing...")
@@ -527,6 +561,11 @@ fn render_endpoint_card(
                 }
             });
 
+            if let Some(api_res) = app.switcher_api_test_results.get(&ep.id) {
+                ui.add_space(4.0);
+                crate::ui::switcher_page::render_api_test_result(ui, api_res, lang, t);
+            }
+
             if !ep.notes.is_empty() {
                 ui.add_space(3.0);
                 ui.label(RichText::new(&ep.notes).size(10.5).color(t.text_dim));
@@ -571,6 +610,7 @@ fn render_endpoint_editor(
                     proto.label(lang.is_en()),
                     t,
                 )
+                .on_hover_text(proto.description(lang.is_en()))
                 .clicked()
                 {
                     app.endpoint_editor.protocol = proto;
@@ -587,6 +627,18 @@ fn render_endpoint_editor(
                 }
             }
         });
+
+        if app.endpoint_editor.protocol == ApiProtocol::OpenAiResponses {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(lang.tr(
+                    "将统一使用 /v1/responses 下发至 Codex、OpenCode (@ai-sdk/openai)、Qwen (wireApi: responses)、Kimi (openai_responses) 与 OpenClaw (openai-responses)",
+                    "Deploys /v1/responses to Codex, OpenCode (@ai-sdk/openai), Qwen (wireApi: responses), Kimi (openai_responses), and OpenClaw (openai-responses)",
+                ))
+                .size(10.5)
+                .color(t.text_muted),
+            );
+        }
 
         ui.add_space(6.0);
         let presets = crate::switcher::presets::presets_for_tool(
@@ -626,6 +678,7 @@ fn render_endpoint_editor(
             ui.add_space(5.0);
         }
 
+        let mut trigger_api_test = false;
         egui::Grid::new("switcher_endpoint_editor_grid")
             .num_columns(2)
             .spacing([10.0, 6.0])
@@ -679,7 +732,9 @@ fn render_endpoint_editor(
                         egui::TextEdit::singleline(&mut app.endpoint_editor.default_model)
                             .desired_width(290.0)
                             .hint_text(match app.endpoint_editor.protocol {
-                                ApiProtocol::OpenAi => "gpt-5.4 / deepseek-chat",
+                                ApiProtocol::OpenAi | ApiProtocol::OpenAiResponses => {
+                                    "gpt-5.4 / deepseek-chat"
+                                }
                                 ApiProtocol::Anthropic => "claude-sonnet-4-6",
                                 ApiProtocol::Gemini => "gemini-2.5-pro",
                             }),
@@ -773,7 +828,50 @@ fn render_endpoint_editor(
                     egui::TextEdit::singleline(&mut app.endpoint_editor.notes).desired_width(380.0),
                 );
                 ui.end_row();
+
+                ui.label(
+                    RichText::new(lang.tr("接口测试:", "API Test:"))
+                        .size(11.0)
+                        .color(t.text_muted),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.endpoint_editor.test_prompt)
+                            .desired_width(220.0)
+                            .hint_text(crate::switcher::DEFAULT_API_TEST_PROMPT),
+                    );
+                    if app.endpoint_editor.is_testing_api {
+                        pill_badge(ui, lang.tr("测试中...", "Testing..."), t.purple, t);
+                    } else if icons::action_button(
+                        ui,
+                        Icon::Sparkles,
+                        lang.tr("测试接口", "Test API"),
+                        t.purple,
+                        theme::with_alpha(t.purple, 22),
+                        t.row_hover,
+                        t.purple,
+                        t.control_rounding,
+                    )
+                    .on_hover_text(lang.tr(
+                        "按当前选择的协议与默认模型发送测试消息（默认「你好」）",
+                        "Send test prompt (default \"你好\") using selected protocol and default model",
+                    ))
+                    .clicked()
+                    {
+                        trigger_api_test = true;
+                    }
+                });
+                ui.end_row();
             });
+
+        if trigger_api_test {
+            app.trigger_endpoint_editor_api_test(root_ctx);
+        }
+
+        if let Some(api_res) = &app.endpoint_editor.api_test_result {
+            ui.add_space(5.0);
+            crate::ui::switcher_page::render_api_test_result(ui, api_res, lang, t);
+        }
 
         if let Some((ok, msg)) = &app.endpoint_editor.fetch_models_status {
             ui.add_space(5.0);
@@ -1190,7 +1288,7 @@ fn render_override_section(app: &mut TokenHudApp, ui: &mut egui::Ui, t: &ThemeTo
                         }
                         SwitchTool::Codex => {
                             ui.label(
-                                RichText::new("Codex Provider / Wire:")
+                                RichText::new(lang.tr("Provider / 接口类型:", "Provider / Wire API:"))
                                     .size(11.0)
                                     .color(t.text_muted),
                             );
@@ -1205,8 +1303,14 @@ fn render_override_section(app: &mut TokenHudApp, ui: &mut egui::Ui, t: &ThemeTo
                                 } else {
                                     ov.codex_wire_api.clone()
                                 };
-                                for w in ["responses", "chat"] {
-                                    if pill_tab(ui, cur_wire == w, w, t).clicked() {
+                                for (w, tip) in [
+                                    ("responses", lang.tr("Responses API (/v1/responses)", "Responses API (/v1/responses)")),
+                                    ("chat", lang.tr("标准 Chat Completions (/v1/chat/completions)", "Standard Chat Completions (/v1/chat/completions)")),
+                                ] {
+                                    if pill_tab(ui, cur_wire == w, w, t)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
                                         ov.codex_wire_api = if w == "responses" {
                                             String::new()
                                         } else {
@@ -1214,16 +1318,20 @@ fn render_override_section(app: &mut TokenHudApp, ui: &mut egui::Ui, t: &ThemeTo
                                         };
                                     }
                                 }
-                                let mut use_bearer = ov.codex_use_bearer_token.unwrap_or(false);
+                                let mut use_bearer = ov.codex_use_bearer_token.unwrap_or(true);
                                 if toggle_switch(ui, &mut use_bearer, t).changed() {
                                     ov.codex_use_bearer_token =
-                                        if use_bearer { Some(true) } else { None };
+                                        if use_bearer { None } else { Some(false) };
                                 }
                                 ui.label(
-                                    RichText::new("Bearer Token")
+                                    RichText::new(lang.tr("保留官方登录", "Keep Official Login"))
                                         .size(10.8)
                                         .color(t.text_muted),
-                                );
+                                )
+                                .on_hover_text(lang.tr(
+                                    "开启后将 Key 写入 config.toml 的 experimental_bearer_token，保留并恢复 auth.json 中的 ChatGPT OAuth；关闭则写入 auth.json 的 OPENAI_API_KEY",
+                                    "Write key to experimental_bearer_token in config.toml and preserve/restore ChatGPT OAuth in auth.json; turn off to write OPENAI_API_KEY in auth.json",
+                                ));
                             });
                             ui.end_row();
                         }
@@ -1233,17 +1341,108 @@ fn render_override_section(app: &mut TokenHudApp, ui: &mut egui::Ui, t: &ThemeTo
                                     .size(11.0)
                                     .color(t.text_muted),
                             );
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut ov.opencode_provider_key)
+                                            .desired_width(120.0)
+                                            .hint_text(lang.tr("默认按名称生成", "auto from name")),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut ov.opencode_npm)
+                                            .desired_width(210.0)
+                                            .hint_text(proto.default_opencode_npm()),
+                                    );
+                                });
+                                ui.add_space(3.0);
+                                let cur_npm = if ov.opencode_npm.is_empty() {
+                                    proto.default_opencode_npm().to_string()
+                                } else {
+                                    ov.opencode_npm.clone()
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    for (lbl, npm_pkg, tip) in [
+                                        (
+                                            "Chat",
+                                            "@ai-sdk/openai-compatible",
+                                            "/v1/chat/completions (@ai-sdk/openai-compatible)",
+                                        ),
+                                        (
+                                            "Responses",
+                                            "@ai-sdk/openai",
+                                            "/v1/responses (@ai-sdk/openai)",
+                                        ),
+                                        (
+                                            "Anthropic",
+                                            "@ai-sdk/anthropic",
+                                            "/v1/messages (@ai-sdk/anthropic)",
+                                        ),
+                                        (
+                                            "Gemini",
+                                            "@ai-sdk/google",
+                                            "/v1beta (@ai-sdk/google)",
+                                        ),
+                                    ] {
+                                        if pill_tab(ui, cur_npm == npm_pkg, lbl, t)
+                                            .on_hover_text(tip)
+                                            .clicked()
+                                        {
+                                            ov.opencode_npm =
+                                                if npm_pkg == proto.default_opencode_npm() {
+                                                    String::new()
+                                                } else {
+                                                    npm_pkg.to_string()
+                                                };
+                                        }
+                                    }
+                                });
+                            });
+                            ui.end_row();
+                        }
+                        SwitchTool::Qwen => {
+                            ui.label(
+                                RichText::new(lang.tr("接口类型:", "API Type:"))
+                                    .size(11.0)
+                                    .color(t.text_muted),
+                            );
                             ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut ov.opencode_provider_key)
-                                        .desired_width(120.0)
-                                        .hint_text(lang.tr("默认按名称生成", "auto from name")),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut ov.opencode_npm)
-                                        .desired_width(210.0)
-                                        .hint_text(proto.default_opencode_npm()),
-                                );
+                                let cur_qw = if ov.qwen_wire_api.is_empty() {
+                                    proto.default_qwen_wire_api()
+                                } else {
+                                    crate::switcher::hub::normalize_qwen_wire_api(&ov.qwen_wire_api)
+                                };
+                                for (qw_val, qw_lbl, qw_tip) in [
+                                    (
+                                        "",
+                                        "Chat",
+                                        lang.tr(
+                                            "标准 Chat Completions (/v1/chat/completions)",
+                                            "Standard Chat Completions (/v1/chat/completions)",
+                                        ),
+                                    ),
+                                    (
+                                        "responses",
+                                        "Responses",
+                                        lang.tr(
+                                            "Responses API (/v1/responses，写入 wireApi: responses)",
+                                            "Responses API (/v1/responses, writes wireApi: responses)",
+                                        ),
+                                    ),
+                                ] {
+                                    if pill_tab(ui, cur_qw == qw_val, qw_lbl, t)
+                                        .on_hover_text(qw_tip)
+                                        .clicked()
+                                    {
+                                        ov.qwen_wire_api = if qw_val == proto.default_qwen_wire_api() {
+                                            String::new()
+                                        } else if qw_val == "responses" {
+                                            "responses".to_string()
+                                        } else {
+                                            "chat".to_string()
+                                        };
+                                    }
+                                }
                             });
                             ui.end_row();
                         }
@@ -1264,8 +1463,17 @@ fn render_override_section(app: &mut TokenHudApp, ui: &mut egui::Ui, t: &ThemeTo
                                 } else {
                                     ov.kimi_provider_type.clone()
                                 };
-                                for kt in ["openai_legacy", "kimi", "openai", "anthropic"] {
-                                    if pill_tab(ui, cur_kt == kt, kt, t).clicked() {
+                                for (kt, tip) in [
+                                    ("openai_legacy", "/v1/chat/completions (openai_legacy)"),
+                                    ("openai_responses", "/v1/responses (openai_responses)"),
+                                    ("kimi", "Kimi Coding native"),
+                                    ("openai", "OpenAI provider type"),
+                                    ("anthropic", "/v1/messages (anthropic)"),
+                                ] {
+                                    if pill_tab(ui, cur_kt == kt, kt, t)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
                                         ov.kimi_provider_type = if kt == proto.default_kimi_type() {
                                             String::new()
                                         } else {
@@ -1293,13 +1501,16 @@ fn render_override_section(app: &mut TokenHudApp, ui: &mut egui::Ui, t: &ThemeTo
                                 } else {
                                     ov.openclaw_api_type.clone()
                                 };
-                                for api_t in [
-                                    "openai-completions",
-                                    "openai-responses",
-                                    "anthropic-messages",
-                                    "google-generative-ai",
+                                for (api_t, tip) in [
+                                    ("openai-completions", "/v1/chat/completions"),
+                                    ("openai-responses", "/v1/responses"),
+                                    ("anthropic-messages", "/v1/messages"),
+                                    ("google-generative-ai", "/v1beta"),
                                 ] {
-                                    if pill_tab(ui, cur_api == api_t, api_t, t).clicked() {
+                                    if pill_tab(ui, cur_api == api_t, api_t, t)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
                                         ov.openclaw_api_type =
                                             if api_t == proto.default_openclaw_api() {
                                                 String::new()
@@ -1320,7 +1531,7 @@ fn render_override_section(app: &mut TokenHudApp, ui: &mut egui::Ui, t: &ThemeTo
                             );
                             ui.end_row();
                         }
-                        SwitchTool::Gemini | SwitchTool::Qwen | SwitchTool::IFlow => {}
+                        SwitchTool::Gemini | SwitchTool::IFlow => {}
                     }
                 });
 

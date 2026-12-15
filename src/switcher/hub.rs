@@ -6,34 +6,73 @@ use super::{sanitize_toml_key, BalanceQueryMode, ProviderProfile, ProviderStore,
 
 static ENDPOINT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 共享 API 接口支持的三大基础协议家族
+/// 共享 API 接口支持的协议家族
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ApiProtocol {
     #[default]
     OpenAi,
+    #[serde(rename = "openai-responses", alias = "openai_responses", alias = "responses")]
+    OpenAiResponses,
     Anthropic,
     Gemini,
 }
 
+pub fn normalize_qwen_wire_api(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("responses") {
+        "responses"
+    } else {
+        ""
+    }
+}
+
 impl ApiProtocol {
-    pub const ALL: [ApiProtocol; 3] = [
+    pub const ALL: [ApiProtocol; 4] = [
         ApiProtocol::OpenAi,
+        ApiProtocol::OpenAiResponses,
         ApiProtocol::Anthropic,
         ApiProtocol::Gemini,
     ];
 
-    pub fn label(self, is_en: bool) -> &'static str {
+    pub fn label(self, _is_en: bool) -> &'static str {
+        match self {
+            ApiProtocol::OpenAi => "OpenAI Chat",
+            ApiProtocol::OpenAiResponses => "OpenAI Responses",
+            ApiProtocol::Anthropic => "Anthropic",
+            ApiProtocol::Gemini => "Gemini",
+        }
+    }
+
+    pub fn description(self, is_en: bool) -> &'static str {
         match self {
             ApiProtocol::OpenAi => {
                 if is_en {
-                    "OpenAI-Compat"
+                    "Standard OpenAI Chat Completions (/v1/chat/completions)"
                 } else {
-                    "OpenAI 兼容"
+                    "标准 OpenAI Chat Completions 接口 (/v1/chat/completions)"
                 }
             }
-            ApiProtocol::Anthropic => "Anthropic",
-            ApiProtocol::Gemini => "Gemini",
+            ApiProtocol::OpenAiResponses => {
+                if is_en {
+                    "OpenAI Responses API (/v1/responses) — for relays or Codex-only endpoints that disabled /v1/chat/completions"
+                } else {
+                    "OpenAI Responses API (/v1/responses) — 适用于已停用 /v1/chat/completions 的站点或 Codex 专属接口"
+                }
+            }
+            ApiProtocol::Anthropic => {
+                if is_en {
+                    "Anthropic Messages API (/v1/messages)"
+                } else {
+                    "Anthropic Messages 接口 (/v1/messages)"
+                }
+            }
+            ApiProtocol::Gemini => {
+                if is_en {
+                    "Google Gemini Native API (/v1beta)"
+                } else {
+                    "Google Gemini 原生接口 (/v1beta)"
+                }
+            }
         }
     }
 
@@ -46,6 +85,13 @@ impl ApiProtocol {
                 SwitchTool::Kimi,
                 SwitchTool::IFlow,
                 SwitchTool::CodeBuddy,
+                SwitchTool::OpenClaw,
+            ],
+            ApiProtocol::OpenAiResponses => &[
+                SwitchTool::Codex,
+                SwitchTool::OpenCode,
+                SwitchTool::Qwen,
+                SwitchTool::Kimi,
                 SwitchTool::OpenClaw,
             ],
             ApiProtocol::Anthropic => &[
@@ -68,7 +114,7 @@ impl ApiProtocol {
 
     pub fn fetch_tool_hint(self) -> SwitchTool {
         match self {
-            ApiProtocol::OpenAi => SwitchTool::Codex,
+            ApiProtocol::OpenAi | ApiProtocol::OpenAiResponses => SwitchTool::Codex,
             ApiProtocol::Anthropic => SwitchTool::Claude,
             ApiProtocol::Gemini => SwitchTool::Gemini,
         }
@@ -76,7 +122,7 @@ impl ApiProtocol {
 
     pub fn preset_tool_hint(self) -> SwitchTool {
         match self {
-            ApiProtocol::OpenAi => SwitchTool::Codex,
+            ApiProtocol::OpenAi | ApiProtocol::OpenAiResponses => SwitchTool::Codex,
             ApiProtocol::Anthropic => SwitchTool::Claude,
             ApiProtocol::Gemini => SwitchTool::Gemini,
         }
@@ -85,6 +131,7 @@ impl ApiProtocol {
     pub fn default_opencode_npm(self) -> &'static str {
         match self {
             ApiProtocol::OpenAi => "@ai-sdk/openai-compatible",
+            ApiProtocol::OpenAiResponses => "@ai-sdk/openai",
             ApiProtocol::Anthropic => "@ai-sdk/anthropic",
             ApiProtocol::Gemini => "@ai-sdk/google",
         }
@@ -92,6 +139,7 @@ impl ApiProtocol {
 
     pub fn default_kimi_type(self) -> &'static str {
         match self {
+            ApiProtocol::OpenAiResponses => "openai_responses",
             ApiProtocol::Anthropic => "anthropic",
             ApiProtocol::OpenAi | ApiProtocol::Gemini => "openai_legacy",
         }
@@ -100,8 +148,16 @@ impl ApiProtocol {
     pub fn default_openclaw_api(self) -> &'static str {
         match self {
             ApiProtocol::OpenAi => "openai-completions",
+            ApiProtocol::OpenAiResponses => "openai-responses",
             ApiProtocol::Anthropic => "anthropic-messages",
             ApiProtocol::Gemini => "google-generative-ai",
+        }
+    }
+
+    pub fn default_qwen_wire_api(self) -> &'static str {
+        match self {
+            ApiProtocol::OpenAiResponses => "responses",
+            ApiProtocol::OpenAi | ApiProtocol::Anthropic | ApiProtocol::Gemini => "",
         }
     }
 
@@ -116,6 +172,21 @@ impl ApiProtocol {
             ApiProtocol::Gemini
         } else {
             ApiProtocol::OpenAi
+        }
+    }
+
+    pub fn infer_from_profile(profile: &ProviderProfile) -> Self {
+        let is_responses = match profile.tool {
+            SwitchTool::OpenCode => profile.opencode_npm.trim() == "@ai-sdk/openai",
+            SwitchTool::OpenClaw => profile.openclaw_api_type.trim() == "openai-responses",
+            SwitchTool::Kimi => profile.kimi_provider_type.trim() == "openai_responses",
+            SwitchTool::Qwen => normalize_qwen_wire_api(&profile.qwen_wire_api) == "responses",
+            _ => false,
+        };
+        if is_responses {
+            ApiProtocol::OpenAiResponses
+        } else {
+            Self::infer_from_tool_and_url(profile.tool, &profile.base_url)
         }
     }
 }
@@ -147,6 +218,8 @@ pub struct ToolDeploymentOverride {
     pub kimi_provider_type: String,
     #[serde(default)]
     pub openclaw_api_type: String,
+    #[serde(default)]
+    pub qwen_wire_api: String,
 }
 
 impl ToolDeploymentOverride {
@@ -163,6 +236,7 @@ impl ToolDeploymentOverride {
             && self.extra_provider_key.trim().is_empty()
             && self.kimi_provider_type.trim().is_empty()
             && self.openclaw_api_type.trim().is_empty()
+            && self.qwen_wire_api.trim().is_empty()
     }
 
     pub fn trimmed(&self) -> Self {
@@ -179,6 +253,7 @@ impl ToolDeploymentOverride {
             extra_provider_key: self.extra_provider_key.trim().to_string(),
             kimi_provider_type: self.kimi_provider_type.trim().to_string(),
             openclaw_api_type: self.openclaw_api_type.trim().to_string(),
+            qwen_wire_api: self.qwen_wire_api.trim().to_string(),
         }
     }
 }
@@ -330,7 +405,7 @@ impl ApiKeyEndpoint {
         } else {
             ov.codex_wire_api
         };
-        profile.codex_use_bearer_token = ov.codex_use_bearer_token.unwrap_or(false);
+        profile.codex_use_bearer_token = ov.codex_use_bearer_token.unwrap_or(true);
 
         profile.opencode_provider_key = if ov.opencode_provider_key.is_empty() {
             sanitized_name.clone()
@@ -361,6 +436,11 @@ impl ApiKeyEndpoint {
             self.protocol.default_openclaw_api().to_string()
         } else {
             ov.openclaw_api_type
+        };
+        profile.qwen_wire_api = if ov.qwen_wire_api.is_empty() {
+            self.protocol.default_qwen_wire_api().to_string()
+        } else {
+            normalize_qwen_wire_api(&ov.qwen_wire_api).to_string()
         };
 
         profile
@@ -404,8 +484,8 @@ pub fn extract_override_from_profile(
             if !wire.is_empty() && wire != "responses" {
                 ov.codex_wire_api = wire.to_string();
             }
-            if profile.codex_use_bearer_token {
-                ov.codex_use_bearer_token = Some(true);
+            if !profile.codex_use_bearer_token {
+                ov.codex_use_bearer_token = Some(false);
             }
         }
         SwitchTool::OpenCode => {
@@ -444,7 +524,17 @@ pub fn extract_override_from_profile(
                 ov.extra_provider_key = pk.to_string();
             }
         }
-        SwitchTool::Gemini | SwitchTool::Qwen | SwitchTool::IFlow => {}
+        SwitchTool::Qwen => {
+            let qw = normalize_qwen_wire_api(&profile.qwen_wire_api);
+            if qw != protocol.default_qwen_wire_api() {
+                ov.qwen_wire_api = if qw == "responses" {
+                    "responses".to_string()
+                } else {
+                    "chat".to_string()
+                };
+            }
+        }
+        SwitchTool::Gemini | SwitchTool::IFlow => {}
     }
 
     ov.trimmed()
@@ -616,7 +706,7 @@ impl ProviderStore {
             return Some(ep_id);
         }
 
-        let protocol = ApiProtocol::infer_from_tool_and_url(profile.tool, &profile.base_url);
+        let protocol = ApiProtocol::infer_from_profile(&profile);
         let name = if profile.name.trim().is_empty() {
             "Shared API Key".to_string()
         } else {
@@ -796,13 +886,22 @@ impl ProviderStore {
                 .collect();
 
             let first = &chosen_profiles[0];
-            let protocol = if chosen_profiles
+            let has_responses = chosen_profiles
                 .iter()
-                .any(|p| ApiProtocol::infer_from_tool_and_url(p.tool, &p.base_url) == ApiProtocol::OpenAi)
+                .any(|p| ApiProtocol::infer_from_profile(p) == ApiProtocol::OpenAiResponses);
+            let has_non_codex_chat = chosen_profiles.iter().any(|p| {
+                p.tool != SwitchTool::Codex
+                    && ApiProtocol::infer_from_profile(p) == ApiProtocol::OpenAi
+            });
+            let protocol = if has_responses && !has_non_codex_chat {
+                ApiProtocol::OpenAiResponses
+            } else if chosen_profiles
+                .iter()
+                .any(|p| ApiProtocol::infer_from_profile(p) == ApiProtocol::OpenAi)
             {
                 ApiProtocol::OpenAi
             } else {
-                ApiProtocol::infer_from_tool_and_url(first.tool, &first.base_url)
+                ApiProtocol::infer_from_profile(first)
             };
 
             let name = chosen_profiles
@@ -1032,6 +1131,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(oc_auth["yunqiao"]["key"], "sk-shared-secret-999");
+
+        let mut store_default = ProviderStore::default();
+        let mut ep_default = ApiKeyEndpoint::new("Default Bearer", ApiProtocol::OpenAi);
+        ep_default.base_url = "https://relay.example.com/v1".to_string();
+        ep_default.api_key = "sk-default-bearer".to_string();
+        ep_default.target_tools = vec![SwitchTool::Codex];
+        store_default.sync_endpoint(ep_default.clone());
+        let codex_default = store_default.linked_profile(&ep_default.id, SwitchTool::Codex).unwrap();
+        assert!(codex_default.codex_use_bearer_token);
+        let ov_default = extract_override_from_profile(
+            codex_default,
+            &ep_default.default_model,
+            ep_default.protocol,
+            &ep_default.name,
+        );
+        assert!(ov_default.codex_use_bearer_token.is_none());
+
+        let mut codex_legacy = codex_default.clone();
+        codex_legacy.codex_use_bearer_token = false;
+        let ov_legacy = extract_override_from_profile(
+            &codex_legacy,
+            &ep_default.default_model,
+            ep_default.protocol,
+            &ep_default.name,
+        );
+        assert_eq!(ov_legacy.codex_use_bearer_token, Some(false));
+        assert!(!ov_legacy.is_empty());
 
         let _ = fs::remove_dir_all(&home);
     }
@@ -1263,5 +1389,79 @@ requires_openai_auth = true
         assert_eq!(report_again.profiles_linked, 0);
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_openai_responses_protocol_materialization_serde_and_inference() {
+        let mut ep = ApiKeyEndpoint::new("Responses Relay", ApiProtocol::OpenAiResponses);
+        ep.base_url = "https://resp.example.com/v1".to_string();
+        ep.api_key = "sk-resp-1".to_string();
+        ep.default_model = "gpt-5.4".to_string();
+        ep.target_tools = vec![
+            SwitchTool::Codex,
+            SwitchTool::OpenCode,
+            SwitchTool::Qwen,
+            SwitchTool::Kimi,
+            SwitchTool::OpenClaw,
+        ];
+
+        let mut store = ProviderStore::default();
+        store.sync_endpoint(ep.clone());
+
+        assert_eq!(
+            store.linked_profile(&ep.id, SwitchTool::Codex).unwrap().codex_wire_api,
+            "responses"
+        );
+        assert_eq!(
+            store.linked_profile(&ep.id, SwitchTool::OpenCode).unwrap().opencode_npm,
+            "@ai-sdk/openai"
+        );
+        assert_eq!(
+            store.linked_profile(&ep.id, SwitchTool::Qwen).unwrap().qwen_wire_api,
+            "responses"
+        );
+        assert_eq!(
+            store.linked_profile(&ep.id, SwitchTool::Kimi).unwrap().kimi_provider_type,
+            "openai_responses"
+        );
+        assert_eq!(
+            store.linked_profile(&ep.id, SwitchTool::OpenClaw).unwrap().openclaw_api_type,
+            "openai-responses"
+        );
+
+        let json = serde_json::to_string(&ep).unwrap();
+        assert!(json.contains(r#""protocol":"openai-responses""#));
+        let roundtrip: ApiKeyEndpoint = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.protocol, ApiProtocol::OpenAiResponses);
+
+        let legacy: ApiProtocol = serde_json::from_str(r#""openai""#).unwrap();
+        assert_eq!(legacy, ApiProtocol::OpenAi);
+
+        for (tool, setup) in [
+            (SwitchTool::OpenCode, "oc"),
+            (SwitchTool::Qwen, "qwen"),
+            (SwitchTool::Kimi, "kimi"),
+            (SwitchTool::OpenClaw, "claw"),
+        ] {
+            let mut s2 = ProviderStore::default();
+            let mut p = ProviderProfile::new(tool, format!("Resp {}", setup));
+            p.base_url = "https://resp-only.test/v1".to_string();
+            p.api_key = "sk-1".to_string();
+            p.model = "gpt-5.4".to_string();
+            match tool {
+                SwitchTool::OpenCode => p.opencode_npm = "@ai-sdk/openai".to_string(),
+                SwitchTool::Qwen => p.qwen_wire_api = "responses".to_string(),
+                SwitchTool::Kimi => p.kimi_provider_type = "openai_responses".to_string(),
+                SwitchTool::OpenClaw => p.openclaw_api_type = "openai-responses".to_string(),
+                _ => {}
+            }
+            let pid = p.id.clone();
+            s2.upsert(p);
+            let promoted = s2.promote_profile_to_endpoint(&pid).unwrap();
+            assert_eq!(
+                s2.find_endpoint(&promoted).unwrap().protocol,
+                ApiProtocol::OpenAiResponses
+            );
+        }
     }
 }

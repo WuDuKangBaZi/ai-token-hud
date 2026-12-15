@@ -142,6 +142,15 @@ impl ToolDetector {
                     config_dir.join("opencode"),
                 ],
             ),
+            (
+                "dsh",
+                "DeepSeek Harness",
+                "#3b82f6",
+                vec![
+                    home.join(".dsh").join("sessions"),
+                    home.join(".dsh").join("storages"),
+                ],
+            ),
         ];
 
         let mut results = Vec::new();

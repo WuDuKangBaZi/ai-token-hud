@@ -135,11 +135,10 @@ pub fn import_from_cc_switch(db_path: &Path) -> Result<Vec<ProviderProfile>, Str
 
                 if !auth_key.is_empty() {
                     profile.api_key = auth_key;
-                    profile.codex_use_bearer_token = false;
                 } else if !extracted.bearer_token.is_empty() {
                     profile.api_key = extracted.bearer_token;
-                    profile.codex_use_bearer_token = true;
                 }
+                profile.codex_use_bearer_token = true;
 
                 profile.is_official = is_cat_official && profile.base_url.is_empty();
             }
@@ -449,8 +448,7 @@ fn parse_codex_plus_profile(
     profile.source_id = Some(format!("codex-plus-plus:{}:{}", tool.id(), id));
     profile.codex_provider_key = extracted.provider_key;
     profile.codex_wire_api = protocol;
-    profile.codex_use_bearer_token =
-        official_mix || !extracted.bearer_token.is_empty();
+    profile.codex_use_bearer_token = true;
     profile.is_official =
         relay_mode.eq_ignore_ascii_case("official") && !official_mix && profile.base_url.is_empty();
     Some(profile)
@@ -510,6 +508,27 @@ fn extract_codex_toml_fields(toml_str: &str) -> ExtractedCodexToml {
         }
         if let Some(bt) = tbl.get("experimental_bearer_token").and_then(|v| v.as_str()) {
             out.bearer_token = bt.trim().to_string();
+        }
+        if out.bearer_token.is_empty()
+            && let Some(headers) = tbl.get("http_headers").and_then(|v| v.as_table_like())
+            && let Some(raw) = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .and_then(|(_, v)| v.as_str())
+        {
+            let trimmed = raw.trim();
+            let token = if trimmed
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+            {
+                trimmed[7..].trim()
+            } else {
+                trimmed
+            };
+            if !token.is_empty() {
+                out.bearer_token = token.to_string();
+            }
         }
     }
 
@@ -656,6 +675,7 @@ mod tests {
         assert_eq!(imported[1].tool, SwitchTool::Codex);
         assert_eq!(imported[1].api_key, "sk-oai-1");
         assert_eq!(imported[1].base_url, "https://codex.test");
+        assert!(imported[1].codex_use_bearer_token);
         assert!(imported[2].is_official);
         assert_eq!(imported[3].tool, SwitchTool::OpenCode);
         assert_eq!(imported[3].model, "deepseek-v4");

@@ -459,7 +459,8 @@ pub fn render_pricing_page(app: &mut TokenHudApp, ui: &mut egui::Ui, ctx: &egui:
                     let hit = item.price.display_name.to_lowercase().contains(&search_q)
                         || item.id.to_lowercase().contains(&search_q)
                         || item.provider.to_lowercase().contains(&search_q)
-                        || prov_disp.to_lowercase().contains(&search_q);
+                        || prov_disp.to_lowercase().contains(&search_q)
+                        || item.release_date.as_deref().is_some_and(|d| d.to_lowercase().contains(&search_q));
                     if !hit {
                         return false;
                     }
@@ -470,18 +471,20 @@ pub fn render_pricing_page(app: &mut TokenHudApp, ui: &mut egui::Ui, ctx: &egui:
 
         // 表头 ($ / 1M Tokens)
         let gap = 6.0;
-        let avail_w = (ui.available_width() - 12.0).max(520.0);
-        let w_prov = 92.0;
-        let w_in = 76.0;
-        let w_out = 76.0;
-        let w_cache = 78.0;
-        let w_act = 86.0;
-        let w_name = (avail_w - w_prov - w_in - w_out - w_cache - w_act - gap * 5.0).max(140.0);
+        let avail_w = (ui.available_width() - 12.0).max(580.0);
+        let w_prov = 88.0;
+        let w_date = 76.0;
+        let w_in = 66.0;
+        let w_out = 66.0;
+        let w_cache = 70.0;
+        let w_act = 56.0;
+        let w_name = (avail_w - w_prov - w_date - w_in - w_out - w_cache - w_act - gap * 6.0).max(122.0);
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
             render_cell(ui, w_name, 19.0, RichText::new(format!("{} ({})", lang.tr("模型名称", "Model"), filtered.len())).size(11.0).strong().color(t.text_muted), false, None);
             render_cell(ui, w_prov, 19.0, RichText::new(lang.tr("厂商", "Provider")).size(11.0).strong().color(t.text_muted), false, None);
+            render_cell(ui, w_date, 19.0, RichText::new(lang.tr("发布日期", "Released")).size(11.0).strong().color(t.text_muted), false, None);
             render_cell(ui, w_in, 19.0, RichText::new(lang.tr("输入 $/1M", "In $/1M")).size(11.0).strong().color(t.text_muted), true, None);
             render_cell(ui, w_out, 19.0, RichText::new(lang.tr("输出 $/1M", "Out $/1M")).size(11.0).strong().color(t.text_muted), true, None);
             render_cell(ui, w_cache, 19.0, RichText::new(lang.tr("缓存 $/1M", "Cache $/1M")).size(11.0).strong().color(t.text_muted), true, None);
@@ -523,16 +526,22 @@ pub fn render_pricing_page(app: &mut TokenHudApp, ui: &mut egui::Ui, ctx: &egui:
                             if is_custom {
                                 title.push_str(lang.tr(" ★", " ★"));
                             }
+                            let release_str = item.release_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
                             let tip = format!(
                                 "ID: {}\n¥/1M: In ¥{:.2} / Out ¥{:.2}{}",
                                 id,
                                 p.input * app.config.usd_to_cny_rate,
                                 p.output * app.config.usd_to_cny_rate,
-                                item.release_date.as_deref().filter(|s| !s.is_empty()).map(|d| format!("\nReleased: {}", d)).unwrap_or_default()
+                                release_str.map(|d| format!("\n{}: {}", lang.tr("发布日期", "Released"), d)).unwrap_or_default()
                             );
                             let name_col = if is_custom { t.warning } else { t.text_primary };
                             render_cell(ui, w_name, 23.0, RichText::new(title).size(11.5).strong().color(name_col), false, Some(&tip));
                             render_cell(ui, w_prov, 23.0, RichText::new(prov_label).size(10.8).color(prov_col), false, None);
+                            let (date_text, date_col) = match release_str {
+                                Some(d) => (d, t.text_secondary),
+                                None => ("—", t.text_dim),
+                            };
+                            render_cell(ui, w_date, 23.0, RichText::new(date_text).font(theme::mono(10.5)).color(date_col), false, None);
                             render_cell(ui, w_in, 23.0, RichText::new(format!("${:.2}", p.input)).font(theme::mono(11.0)).color(t.text_secondary), true, None);
                             render_cell(ui, w_out, 23.0, RichText::new(format!("${:.2}", p.output)).font(theme::mono(11.0)).strong().color(t.cost_gold), true, None);
                             render_cell(ui, w_cache, 23.0, RichText::new(format!("${:.3}", p.cache_read)).font(theme::mono(10.8)).color(t.text_muted), true, None);

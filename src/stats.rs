@@ -1013,6 +1013,9 @@ impl StatsEngine {
 
         // 特殊旗舰与代号前置匹配
         if lower.contains("astra") {
+            if lower.contains("6.3") || lower.contains("6-3") {
+                return "GPT-6.3 Astra".to_string();
+            }
             if lower.contains("6.2") || lower.contains("6-2") {
                 return "GPT-6.2 Astra".to_string();
             }
@@ -1405,6 +1408,7 @@ mod tests {
         assert_eq!(StatsEngine::short_model_name("gemini-4-neon"), "Gemini 4 Neon");
         assert_eq!(StatsEngine::short_model_name("gemini-4-carbon"), "Gemini 4 Carbon");
         assert_eq!(StatsEngine::short_model_name("openai/gpt-6.2-astra"), "GPT-6.2 Astra");
+        assert_eq!(StatsEngine::short_model_name("gpt-6.3-astra"), "GPT-6.3 Astra");
         assert_eq!(StatsEngine::short_model_name("claude-sonnet-4-6"), "Sonnet 4.6");
         assert_eq!(StatsEngine::short_model_name("grok-4.7"), "Grok 4.7");
         assert_eq!(StatsEngine::short_model_name("MiniMax-M2.7"), "MiniMax M2.7");

@@ -124,6 +124,12 @@ impl SessionProjectIndex {
                 &mut self.map,
             );
         }
+
+        // 7. 索引 DeepSeek Harness 会话 (~/.dsh/storages/session_projcache + workspace.json + sessions/)
+        let dsh_root = home.join(".dsh");
+        if dsh_root.exists() {
+            index_dsh_dir(&dsh_root, &mut self.map);
+        }
     }
 }
 
@@ -1171,6 +1177,301 @@ pub fn index_gemini_tmp_dir(
     }
 }
 
+fn peek_dsh_session_header(path: &Path, is_zst: bool) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let Ok(f) = File::open(path) else {
+        return (None, None, None, None);
+    };
+    let mut found_sid: Option<String> = None;
+    let mut found_cwd: Option<String> = None;
+    let mut found_parent: Option<String> = None;
+    let mut found_title: Option<String> = None;
+
+    let mut inspect = |lines_iter: &mut dyn Iterator<Item = String>| {
+        for line in lines_iter.take(25) {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                "session" => {
+                    if found_sid.is_none() {
+                        found_sid = v
+                            .get("id")
+                            .and_then(|s| s.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                    }
+                    if found_cwd.is_none() {
+                        found_cwd = v
+                            .get("cwd")
+                            .and_then(|s| s.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                    }
+                    if found_parent.is_none() {
+                        found_parent = v
+                            .get("parentSession")
+                            .and_then(|s| s.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                    }
+                }
+                "session/title" => {
+                    if found_title.is_none() {
+                        found_title = v
+                            .get("data")
+                            .and_then(|d| d.get("title"))
+                            .and_then(|s| s.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                    }
+                }
+                _ => {}
+            }
+            if found_sid.is_some() && found_cwd.is_some() && found_title.is_some() {
+                break;
+            }
+        }
+    };
+
+    if is_zst {
+        if let Ok(decoder) = zstd::stream::read::Decoder::new(f) {
+            let reader = BufReader::with_capacity(8192, decoder.single_frame());
+            let mut iter = reader.lines().map_while(Result::ok);
+            inspect(&mut iter);
+        }
+    } else {
+        let reader = BufReader::new(f);
+        let mut iter = reader.lines().map_while(Result::ok);
+        inspect(&mut iter);
+    }
+
+    (found_sid, found_cwd, found_parent, found_title)
+}
+
+/// 7. 索引 DeepSeek Harness 项目与会话 (`~/.dsh/storages/session_projcache` + `workspace.json` + `sessions/`)
+pub fn index_dsh_dir(dsh_root: &Path, map: &mut HashMap<String, SessionMeta>) {
+    // 7.1 读取 storages/session_projcache/sessions/*.json
+    let projcache_dir = dsh_root
+        .join("storages")
+        .join("session_projcache")
+        .join("sessions");
+    if let Ok(entries) = fs::read_dir(&projcache_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(sid) = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+            else {
+                continue;
+            };
+            let Ok(raw) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let record = v.get("record").unwrap_or(&v);
+            let raw_cwd = record
+                .get("identity")
+                .and_then(|id| id.get("cwd"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let project_path = normalize_workspace_path(raw_cwd);
+            let project_name = if !project_path.is_empty() {
+                basename_from_path(&project_path)
+            } else {
+                String::new()
+            };
+            let title = record
+                .get("rows")
+                .and_then(|r| r.get("title"))
+                .and_then(|t| t.get("val"))
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            if !project_path.is_empty() || title.is_some() {
+                map.entry(sid).or_insert(SessionMeta {
+                    project_name,
+                    project_path,
+                    title,
+                });
+            }
+        }
+    }
+
+    // 7.2 读取 storages/workspace.json
+    let ws_json = dsh_root.join("storages").join("workspace.json");
+    if ws_json.is_file()
+        && let Ok(raw) = fs::read_to_string(&ws_json)
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        && let Some(workspaces) = v
+            .get("tables")
+            .and_then(|t| t.get("workspaces"))
+            .and_then(|w| w.as_object())
+    {
+        for ws in workspaces.values() {
+            let raw_path = ws.get("path").and_then(|s| s.as_str()).unwrap_or("");
+            let project_path = normalize_workspace_path(raw_path);
+            let ws_title = ws
+                .get("title")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let project_name = if !project_path.is_empty() {
+                basename_from_path(&project_path)
+            } else if let Some(t) = ws_title {
+                t.to_string()
+            } else {
+                continue;
+            };
+            let Some(sids) = ws.get("sessionIds").and_then(|a| a.as_array()) else {
+                continue;
+            };
+            for sid_val in sids {
+                let Some(sid) = sid_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                map.entry(sid)
+                    .and_modify(|m| {
+                        if m.project_path.is_empty() && !project_path.is_empty() {
+                            m.project_path = project_path.clone();
+                            m.project_name = project_name.clone();
+                        }
+                    })
+                    .or_insert_with(|| SessionMeta {
+                        project_name: project_name.clone(),
+                        project_path: project_path.clone(),
+                        title: None,
+                    });
+            }
+        }
+    }
+
+    // 7.3 兜底扫描 sessions/<encoded-project>/<session-id>/session*.jsonl(.zstd/.zst) 首帧
+    let sessions_dir = dsh_root.join("sessions");
+    let Ok(proj_dirs) = fs::read_dir(&sessions_dir) else {
+        return;
+    };
+    for proj in proj_dirs.flatten() {
+        let proj_path = proj.path();
+        if !proj_path.is_dir() {
+            continue;
+        }
+        let Ok(sess_dirs) = fs::read_dir(&proj_path) else {
+            continue;
+        };
+        for sess in sess_dirs.flatten() {
+            let sess_path = sess.path();
+            if !sess_path.is_dir() {
+                continue;
+            }
+            let dir_sid = sess.file_name().to_string_lossy().trim().to_string();
+            if dir_sid.is_empty() {
+                continue;
+            }
+            if map.get(&dir_sid).is_some_and(|m| !m.project_path.is_empty()) {
+                continue;
+            }
+
+            let Ok(files) = fs::read_dir(&sess_path) else {
+                continue;
+            };
+            let target = files
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| {
+                                n.ends_with(".jsonl.zstd")
+                                    || n.ends_with(".jsonl.zst")
+                                    || n.ends_with(".jsonl")
+                            })
+                });
+            let Some(file_path) = target else {
+                continue;
+            };
+            let is_zst = file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".zstd") || n.ends_with(".zst"));
+            let (hdr_sid, hdr_cwd, hdr_parent, hdr_title) =
+                peek_dsh_session_header(&file_path, is_zst);
+            let own_sid = hdr_sid.unwrap_or_else(|| dir_sid.clone());
+            let mut project_path = hdr_cwd
+                .as_deref()
+                .map(normalize_workspace_path)
+                .unwrap_or_default();
+            let mut project_name = if !project_path.is_empty() {
+                basename_from_path(&project_path)
+            } else {
+                String::new()
+            };
+
+            if project_path.is_empty()
+                && let Some(ref ps) = hdr_parent
+                && let Some(parent_meta) = map.get(ps).cloned()
+                && !parent_meta.project_path.is_empty()
+            {
+                project_path = parent_meta.project_path;
+                project_name = parent_meta.project_name;
+            }
+
+            if project_path.is_empty() && hdr_title.is_none() {
+                continue;
+            }
+
+            let meta = SessionMeta {
+                project_name: project_name.clone(),
+                project_path: project_path.clone(),
+                title: hdr_title,
+            };
+            map.entry(own_sid.clone())
+                .and_modify(|m| {
+                    if m.project_path.is_empty() && !meta.project_path.is_empty() {
+                        m.project_path = meta.project_path.clone();
+                        m.project_name = meta.project_name.clone();
+                    }
+                    if m.title.is_none() {
+                        m.title = meta.title.clone();
+                    }
+                })
+                .or_insert_with(|| meta.clone());
+
+            if dir_sid != own_sid {
+                map.entry(dir_sid).or_insert_with(|| meta.clone());
+            }
+            if let Some(ps) = hdr_parent
+                && !project_path.is_empty()
+            {
+                map.entry(ps).or_insert(SessionMeta {
+                    project_name,
+                    project_path,
+                    title: None,
+                });
+            }
+        }
+    }
+}
+
 pub struct ProjectStatsEngine;
 
 impl ProjectStatsEngine {
@@ -1850,6 +2151,74 @@ name: Fix startup dev server port warning
         assert_eq!(beta_meta.project_name, "beta-proj");
         assert_eq!(beta_meta.project_path, "/home/dev/beta-proj");
         assert_eq!(beta_meta.title.as_deref(), Some("Inspect logs"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_dsh_project_attribution() {
+        let base = std::env::temp_dir().join(format!(
+            "ai_token_hud_proj_dsh_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dsh_root = base.join(".dsh");
+        let projcache_dir = dsh_root
+            .join("storages")
+            .join("session_projcache")
+            .join("sessions");
+        fs::create_dir_all(&projcache_dir).unwrap();
+
+        // 1) session_projcache JSON
+        fs::write(
+            projcache_dir.join("session-pc-1.json"),
+            r#"{"version":7,"record":{"identity":{"cwd":"D:\\Novel\\Book1"},"rows":{"title":{"val":"Chapter 12"}}}}"#,
+        )
+        .unwrap();
+
+        // 2) workspace.json
+        fs::write(
+            dsh_root.join("storages").join("workspace.json"),
+            r#"{"tables":{"workspaces":{"ws1":{"path":"D:\\Code\\WorkspaceA","title":"WorkspaceA","sessionIds":["session-ws-2"]}}}}"#,
+        )
+        .unwrap();
+
+        // 3) sessions/*.jsonl.zstd frame-0 fallback
+        let zst_dir = dsh_root
+            .join("sessions")
+            .join("--D-Code-Fallback--")
+            .join("session-zst-3");
+        fs::create_dir_all(&zst_dir).unwrap();
+        let zst_path = zst_dir.join("session.v4.jsonl.zstd");
+        {
+            use std::io::Write;
+            let mut enc = zstd::stream::write::Encoder::new(File::create(&zst_path).unwrap(), 0).unwrap();
+            let lines = concat!(
+                r#"{"type":"session","version":4,"id":"session-zst-3","cwd":"D:\\Code\\FallbackRepo"}"#,
+                "\n",
+                r#"{"type":"session/title","seq":1,"time":1796869884898,"data":{"title":"Fix stream capture"}}"#,
+                "\n"
+            );
+            enc.write_all(lines.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+
+        let mut map = HashMap::new();
+        index_dsh_dir(&dsh_root, &mut map);
+
+        let m1 = map.get("session-pc-1").expect("dsh projcache meta missing");
+        assert_eq!(m1.project_name, "Book1");
+        assert_eq!(m1.project_path, "D:\\Novel\\Book1");
+        assert_eq!(m1.title.as_deref(), Some("Chapter 12"));
+
+        let m2 = map.get("session-ws-2").expect("dsh workspace.json meta missing");
+        assert_eq!(m2.project_name, "WorkspaceA");
+        assert_eq!(m2.project_path, "D:\\Code\\WorkspaceA");
+
+        let m3 = map.get("session-zst-3").expect("dsh zstd header fallback missing");
+        assert_eq!(m3.project_name, "FallbackRepo");
+        assert_eq!(m3.project_path, "D:\\Code\\FallbackRepo");
+        assert_eq!(m3.title.as_deref(), Some("Fix stream capture"));
 
         let _ = fs::remove_dir_all(&base);
     }

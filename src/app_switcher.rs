@@ -13,6 +13,13 @@ pub enum ModelsFetchTarget {
     Endpoint,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiTestTarget {
+    Card(String),
+    EndpointEditor,
+    ProfileEditor,
+}
+
 #[derive(Debug, Clone)]
 pub struct EndpointEditorState {
     pub open: bool,
@@ -34,6 +41,9 @@ pub struct EndpointEditorState {
     pub model_filter: String,
     pub is_fetching_models: bool,
     pub fetch_models_status: Option<(bool, String)>,
+    pub test_prompt: String,
+    pub is_testing_api: bool,
+    pub api_test_result: Option<crate::switcher::ApiTestOutcome>,
     pub error: Option<String>,
 }
 
@@ -59,6 +69,9 @@ impl Default for EndpointEditorState {
             model_filter: String::new(),
             is_fetching_models: false,
             fetch_models_status: None,
+            test_prompt: crate::switcher::DEFAULT_API_TEST_PROMPT.to_string(),
+            is_testing_api: false,
+            api_test_result: None,
             error: None,
         }
     }
@@ -88,11 +101,15 @@ pub struct SwitcherEditorState {
     pub extra_provider_key: String,
     pub kimi_provider_type: String,
     pub openclaw_api_type: String,
+    pub qwen_wire_api: String,
     pub fetched_models: Vec<String>,
     pub model_filter: String,
     pub is_fetching_models: bool,
     pub fetch_models_status: Option<(bool, String)>,
     pub claude_pick_slot: usize,
+    pub test_prompt: String,
+    pub is_testing_api: bool,
+    pub api_test_result: Option<crate::switcher::ApiTestOutcome>,
     pub error: Option<String>,
 }
 
@@ -114,18 +131,22 @@ impl Default for SwitcherEditorState {
             claude_haiku: String::new(),
             codex_provider_key: "custom".to_string(),
             codex_wire_api: "responses".to_string(),
-            codex_use_bearer_token: false,
+            codex_use_bearer_token: true,
             opencode_provider_key: String::new(),
             opencode_npm: "@ai-sdk/openai-compatible".to_string(),
             extra_models: Vec::new(),
             extra_provider_key: String::new(),
             kimi_provider_type: "openai_legacy".to_string(),
             openclaw_api_type: "openai-completions".to_string(),
+            qwen_wire_api: String::new(),
             fetched_models: Vec::new(),
             model_filter: String::new(),
             is_fetching_models: false,
             fetch_models_status: None,
             claude_pick_slot: 0,
+            test_prompt: crate::switcher::DEFAULT_API_TEST_PROMPT.to_string(),
+            is_testing_api: false,
+            api_test_result: None,
             error: None,
         }
     }
@@ -399,6 +420,165 @@ impl TokenHudApp {
         });
     }
 
+    fn spawn_api_test(
+        &self,
+        target: ApiTestTarget,
+        req: crate::switcher::ApiTestRequest,
+        ctx: &egui::Context,
+    ) {
+        let tx = self.api_test_tx.clone();
+        let ctx_rep = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = crate::switcher::api_test::run_api_test(&req);
+            let _ = tx.send((target, outcome));
+            ctx_rep.request_repaint();
+        });
+    }
+
+    pub fn trigger_endpoint_card_api_test(&mut self, ep: &ApiKeyEndpoint, ctx: &egui::Context) {
+        if self.switcher_api_testing_ids.contains(&ep.id) {
+            return;
+        }
+        let model = if !ep.default_model.trim().is_empty() {
+            ep.default_model.trim().to_string()
+        } else {
+            ep.models
+                .first()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let req = crate::switcher::ApiTestRequest {
+            protocol: crate::switcher::ApiTestProtocol::from_api_protocol(ep.protocol),
+            base_url: ep.base_url.trim().to_string(),
+            api_key: ep.api_key.trim().to_string(),
+            model,
+            prompt: crate::switcher::DEFAULT_API_TEST_PROMPT.to_string(),
+        };
+        if req.base_url.is_empty() || req.model.is_empty() {
+            let outcome = crate::switcher::api_test::run_api_test(&req);
+            self.switcher_api_test_results.insert(ep.id.clone(), outcome);
+            return;
+        }
+        self.switcher_api_testing_ids.insert(ep.id.clone());
+        self.spawn_api_test(ApiTestTarget::Card(ep.id.clone()), req, ctx);
+    }
+
+    pub fn trigger_profile_card_api_test(&mut self, profile: &ProviderProfile, ctx: &egui::Context) {
+        if self.switcher_api_testing_ids.contains(&profile.id) {
+            return;
+        }
+        let base_url = if profile.is_official && profile.base_url.trim().is_empty() {
+            crate::switcher::models::default_official_base_url(profile.tool)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            profile.base_url.trim().to_string()
+        };
+        let model = if !profile.model.trim().is_empty() {
+            profile.model.trim().to_string()
+        } else {
+            profile
+                .extra_models
+                .first()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let req = crate::switcher::ApiTestRequest {
+            protocol: crate::switcher::ApiTestProtocol::from_profile(profile),
+            base_url,
+            api_key: profile.api_key.trim().to_string(),
+            model,
+            prompt: crate::switcher::DEFAULT_API_TEST_PROMPT.to_string(),
+        };
+        if req.base_url.is_empty() || req.model.is_empty() {
+            let outcome = crate::switcher::api_test::run_api_test(&req);
+            self.switcher_api_test_results
+                .insert(profile.id.clone(), outcome);
+            return;
+        }
+        self.switcher_api_testing_ids.insert(profile.id.clone());
+        self.spawn_api_test(ApiTestTarget::Card(profile.id.clone()), req, ctx);
+    }
+
+    pub fn trigger_endpoint_editor_api_test(&mut self, ctx: &egui::Context) {
+        if self.endpoint_editor.is_testing_api {
+            return;
+        }
+        let model = if !self.endpoint_editor.default_model.trim().is_empty() {
+            self.endpoint_editor.default_model.trim().to_string()
+        } else {
+            self.endpoint_editor
+                .models
+                .first()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let req = crate::switcher::ApiTestRequest {
+            protocol: crate::switcher::ApiTestProtocol::from_api_protocol(
+                self.endpoint_editor.protocol,
+            ),
+            base_url: self.endpoint_editor.base_url.trim().to_string(),
+            api_key: self.endpoint_editor.api_key.trim().to_string(),
+            model,
+            prompt: self.endpoint_editor.test_prompt.clone(),
+        };
+        if req.base_url.is_empty() || req.model.is_empty() {
+            self.endpoint_editor.api_test_result =
+                Some(crate::switcher::api_test::run_api_test(&req));
+            return;
+        }
+        self.endpoint_editor.is_testing_api = true;
+        self.endpoint_editor.api_test_result = None;
+        self.spawn_api_test(ApiTestTarget::EndpointEditor, req, ctx);
+    }
+
+    pub fn trigger_profile_editor_api_test(&mut self, ctx: &egui::Context) {
+        if self.switcher_editor.is_testing_api {
+            return;
+        }
+        let tool = self.switcher_selected_tool;
+        let base_url = if self.switcher_editor.is_official && self.switcher_editor.base_url.trim().is_empty() {
+            crate::switcher::models::default_official_base_url(tool)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            self.switcher_editor.base_url.trim().to_string()
+        };
+        let model = if !self.switcher_editor.model.trim().is_empty() {
+            self.switcher_editor.model.trim().to_string()
+        } else {
+            self.switcher_editor
+                .extra_models
+                .first()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let mut temp_profile = ProviderProfile::new(tool, &self.switcher_editor.name);
+        temp_profile.base_url = base_url.clone();
+        temp_profile.is_official = self.switcher_editor.is_official;
+        temp_profile.codex_wire_api = self.switcher_editor.codex_wire_api.clone();
+        temp_profile.opencode_npm = self.switcher_editor.opencode_npm.clone();
+        temp_profile.qwen_wire_api = self.switcher_editor.qwen_wire_api.clone();
+        temp_profile.kimi_provider_type = self.switcher_editor.kimi_provider_type.clone();
+        temp_profile.openclaw_api_type = self.switcher_editor.openclaw_api_type.clone();
+
+        let req = crate::switcher::ApiTestRequest {
+            protocol: crate::switcher::ApiTestProtocol::from_profile(&temp_profile),
+            base_url,
+            api_key: self.switcher_editor.api_key.trim().to_string(),
+            model,
+            prompt: self.switcher_editor.test_prompt.clone(),
+        };
+        if req.base_url.is_empty() || req.model.is_empty() {
+            self.switcher_editor.api_test_result =
+                Some(crate::switcher::api_test::run_api_test(&req));
+            return;
+        }
+        self.switcher_editor.is_testing_api = true;
+        self.switcher_editor.api_test_result = None;
+        self.spawn_api_test(ApiTestTarget::ProfileEditor, req, ctx);
+    }
+
     pub fn trigger_balance_query(
         &mut self,
         base_url: String,
@@ -513,11 +693,15 @@ impl TokenHudApp {
             extra_provider_key: profile.extra_provider_key.clone(),
             kimi_provider_type: profile.kimi_provider_type.clone(),
             openclaw_api_type: profile.openclaw_api_type.clone(),
+            qwen_wire_api: profile.qwen_wire_api.clone(),
             fetched_models: Vec::new(),
             model_filter: String::new(),
             is_fetching_models: false,
             fetch_models_status: None,
             claude_pick_slot: 0,
+            test_prompt: crate::switcher::DEFAULT_API_TEST_PROMPT.to_string(),
+            is_testing_api: false,
+            api_test_result: None,
             error: None,
         };
     }
@@ -528,7 +712,7 @@ impl TokenHudApp {
         }
         let lang = self.config.lang();
         let tool = self.switcher_selected_tool;
-        let effective_url = if self.switcher_editor.is_official {
+        let effective_url = if self.switcher_editor.is_official && self.switcher_editor.base_url.trim().is_empty() {
             crate::switcher::models::default_official_base_url(tool)
                 .unwrap_or("")
                 .to_string()
@@ -572,11 +756,12 @@ impl TokenHudApp {
             );
             return;
         }
-        if !self.switcher_editor.is_official && !self.switcher_editor.base_url.trim().is_empty() {
-            if let Err(e) = crate::http_client::parse_http_url(&self.switcher_editor.base_url) {
-                self.switcher_editor.error = Some(e);
-                return;
-            }
+        if (!self.switcher_editor.is_official || self.switcher_selected_tool == SwitchTool::Codex)
+            && !self.switcher_editor.base_url.trim().is_empty()
+            && let Err(e) = crate::http_client::parse_http_url(&self.switcher_editor.base_url)
+        {
+            self.switcher_editor.error = Some(e);
+            return;
         }
 
         let tool = self.switcher_selected_tool;
@@ -642,6 +827,9 @@ impl TokenHudApp {
         } else {
             self.switcher_editor.openclaw_api_type.trim().to_string()
         };
+        profile.qwen_wire_api =
+            crate::switcher::hub::normalize_qwen_wire_api(&self.switcher_editor.qwen_wire_api)
+                .to_string();
 
         let saved_id = profile.id.clone();
         let was_active = self.provider_store.active_id(tool) == Some(saved_id.as_str());
@@ -716,6 +904,9 @@ impl TokenHudApp {
             model_filter: String::new(),
             is_fetching_models: false,
             fetch_models_status: None,
+            test_prompt: crate::switcher::DEFAULT_API_TEST_PROMPT.to_string(),
+            is_testing_api: false,
+            api_test_result: None,
             error: None,
         };
     }

@@ -593,7 +593,9 @@ impl HudConfig {
 
         // 特殊旗舰与系列别名快速匹配
         if clean.contains("astra") {
-            let key = if clean.contains("6.2") || clean.contains("6-2") {
+            let key = if clean.contains("6.3") || clean.contains("6-3") {
+                "gpt-6.3-astra"
+            } else if clean.contains("6.2") || clean.contains("6-2") {
                 "gpt-6.2-astra"
             } else {
                 "gpt-6-astra"
@@ -642,6 +644,7 @@ impl HudConfig {
             ("claude-3-haiku", "Anthropic Claude", ModelPrice { display_name: "Claude 3 Haiku".into(), input: 0.25, output: 1.25, cache_read: 0.025, cache_write: 0.3125 }),
 
             // ================= 🟢 OpenAI 系列 =================
+            ("gpt-6.3-astra", "OpenAI", ModelPrice { display_name: "GPT-6.3 Astra".into(), input: 8.0, output: 40.0, cache_read: 0.4, cache_write: 10.0 }),
             ("gpt-6.2-astra", "OpenAI", ModelPrice { display_name: "GPT-6.2 Astra".into(), input: 8.0, output: 40.0, cache_read: 0.4, cache_write: 10.0 }),
             ("gpt-6.2-sol", "OpenAI", ModelPrice { display_name: "GPT-6.2 Sol".into(), input: 2.0, output: 10.0, cache_read: 0.1, cache_write: 2.5 }),
             ("gpt-6.1-sol", "OpenAI", ModelPrice { display_name: "GPT-6.1 Sol (编程推理强化)".into(), input: 2.0, output: 10.0, cache_read: 0.1, cache_write: 2.5 }),
@@ -909,6 +912,8 @@ mod tests {
 
         let astra62 = HudConfig::official_price_exact("openai/gpt-6.2-astra").expect("GPT-6.2 Astra 应收录");
         assert_eq!((astra62.input, astra62.output, astra62.cache_write), (8.0, 40.0, 10.0));
+        let astra63 = HudConfig::official_price_exact("gpt-6.3-astra").expect("GPT-6.3 Astra 应收录");
+        assert_eq!((astra63.input, astra63.output, astra63.cache_write), (8.0, 40.0, 10.0));
 
         let haiku55 = HudConfig::official_price_exact("claude-haiku-5.5").expect("点号写法应精确命中");
         assert_eq!((haiku55.input, haiku55.output), (0.1, 0.5));

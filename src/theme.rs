@@ -298,6 +298,8 @@ pub fn provider_color(provider: &str) -> Color32 {
         p if p.contains("Kimi") => Color32::from_rgb(192, 132, 252),
         p if p.contains("智谱") || p.contains("GLM") => Color32::from_rgb(56, 189, 248),
         p if p.contains("MiniMax") => Color32::from_rgb(251, 146, 60),
+        p if p.contains("StepFun") || p.contains("阶跃") => Color32::from_rgb(34, 211, 238),
+        p if p.contains("MiMo") || p.contains("小米") => Color32::from_rgb(251, 146, 60),
         _ => Color32::from_rgb(167, 139, 250),
     }
 }
@@ -314,6 +316,7 @@ pub fn tool_color(id: &str) -> Color32 {
         "continue" => Color32::from_rgb(167, 139, 250),
         "opencode" => Color32::from_rgb(244, 114, 182),
         "gemini" => Color32::from_rgb(96, 165, 250),
+        "dsh" => Color32::from_rgb(59, 130, 246),
         _ => CORAL,
     }
 }
@@ -330,6 +333,7 @@ pub fn tool_short_name<'a>(id: &str, fallback: &'a str) -> &'a str {
         "continue" => "Continue",
         "opencode" => "OpenCode",
         "gemini" => "Gemini CLI",
+        "dsh" => "DS Harness",
         _ => fallback,
     }
 }

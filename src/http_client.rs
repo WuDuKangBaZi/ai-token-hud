@@ -358,13 +358,16 @@ pub fn get_bytes(url: &str, timeout_secs: u32) -> Result<Vec<u8>, String> {
     get_bytes_with_headers(url, &[], timeout_secs)
 }
 
-/// 余额查询专用：禁用重定向、拒绝非本机明文 HTTP、保留状态码与响应体，且错误文案仅暴露 host
+/// 禁用重定向、拒绝非本机明文 HTTP、保留状态码与响应体，且错误文案仅暴露 host
 #[cfg(target_os = "windows")]
-pub fn get_response_no_redirect(
+fn request_no_redirect(
+    method: &str,
     url: &str,
     headers: &[(&str, &str)],
+    req_body: Option<&[u8]>,
     timeout_secs: u32,
     max_bytes: usize,
+    allow_truncate: bool,
 ) -> Result<HttpRawResponse, String> {
     use core::ffi::c_void;
     use std::ptr::{null, null_mut};
@@ -386,7 +389,7 @@ pub fn get_response_no_redirect(
     let max_limit = max_bytes.clamp(1024, MAX_RESPONSE_BYTES);
     let agent = to_wide(concat!("AI-Token-HUD/", env!("CARGO_PKG_VERSION")));
     let host_w = to_wide(&parsed.host);
-    let method_w = to_wide("GET");
+    let method_w = to_wide(method);
     let path_w = to_wide(&parsed.path_and_query);
 
     unsafe {
@@ -464,8 +467,25 @@ pub fn get_response_no_redirect(
             Some(w) => (w.as_ptr(), (w.len().saturating_sub(1)) as u32),
             None => (null(), 0),
         };
+        let (body_ptr, body_len) = match req_body {
+            Some(b) if !b.is_empty() => {
+                let len = u32::try_from(b.len())
+                    .map_err(|_| format!("请求体过大 ({})", parsed.host))?;
+                (b.as_ptr().cast::<c_void>(), len)
+            }
+            _ => (null(), 0),
+        };
 
-        if WinHttpSendRequest(request.0, hdr_ptr, hdr_len, null(), 0, 0, 0) == 0 {
+        if WinHttpSendRequest(
+            request.0,
+            hdr_ptr,
+            hdr_len,
+            body_ptr,
+            body_len,
+            body_len,
+            0,
+        ) == 0
+        {
             return Err(format!("发送请求失败 ({}): 错误码 {}", parsed.host, GetLastError()));
         }
         if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
@@ -525,15 +545,25 @@ pub fn get_response_no_redirect(
                 break;
             }
             let chunk_len = available as usize;
-            if body.len().saturating_add(chunk_len) > max_limit {
-                return Err(format!("响应体超过 {} KB 上限 ({})", max_limit / 1024, parsed.host));
-            }
-            let mut buf = vec![0u8; chunk_len];
+            let to_read = if body.len().saturating_add(chunk_len) > max_limit {
+                if allow_truncate {
+                    let remaining = max_limit.saturating_sub(body.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    available.min(remaining as u32)
+                } else {
+                    return Err(format!("响应体超过 {} KB 上限 ({})", max_limit / 1024, parsed.host));
+                }
+            } else {
+                available
+            };
+            let mut buf = vec![0u8; to_read as usize];
             let mut read: u32 = 0;
             if WinHttpReadData(
                 request.0,
                 buf.as_mut_ptr().cast::<c_void>(),
-                available,
+                to_read,
                 &mut read,
             ) == 0
             {
@@ -543,6 +573,9 @@ pub fn get_response_no_redirect(
                 break;
             }
             body.extend_from_slice(&buf[..read as usize]);
+            if allow_truncate && body.len() >= max_limit {
+                break;
+            }
         }
 
         Ok(HttpRawResponse {
@@ -554,11 +587,14 @@ pub fn get_response_no_redirect(
 }
 
 #[cfg(target_os = "linux")]
-pub fn get_response_no_redirect(
+fn request_no_redirect(
+    method: &str,
     url: &str,
     headers: &[(&str, &str)],
+    req_body: Option<&[u8]>,
     timeout_secs: u32,
     max_bytes: usize,
+    allow_truncate: bool,
 ) -> Result<HttpRawResponse, String> {
     use std::io::Read;
     use std::time::Duration;
@@ -582,14 +618,18 @@ pub fn get_response_no_redirect(
     }
 
     let agent = builder.build();
-    let mut req = agent.get(url);
+    let mut req = agent.request(method, url);
     for (k, v) in headers {
         if !k.trim().is_empty() {
             req = req.set(k.trim(), v.trim());
         }
     }
 
-    let resp = match req.call() {
+    let call_res = match req_body {
+        Some(b) => req.send_bytes(b),
+        None => req.call(),
+    };
+    let resp = match call_res {
         Ok(r) => r,
         Err(ureq::Error::Status(_, r)) => r,
         Err(ureq::Error::Transport(t)) => {
@@ -600,11 +640,12 @@ pub fn get_response_no_redirect(
     let status = resp.status();
     let content_type = resp.content_type().to_string();
     let mut body = Vec::new();
+    let read_limit = if allow_truncate { max_limit } else { max_limit + 1 };
     resp.into_reader()
-        .take((max_limit + 1) as u64)
+        .take(read_limit as u64)
         .read_to_end(&mut body)
         .map_err(|e| format!("读取响应体失败 ({}): {}", parsed.host, e))?;
-    if body.len() > max_limit {
+    if !allow_truncate && body.len() > max_limit {
         return Err(format!("响应体超过 {} KB 上限 ({})", max_limit / 1024, parsed.host));
     }
 
@@ -616,13 +657,37 @@ pub fn get_response_no_redirect(
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-pub fn get_response_no_redirect(
+fn request_no_redirect(
+    _method: &str,
     _url: &str,
     _headers: &[(&str, &str)],
+    _req_body: Option<&[u8]>,
     _timeout_secs: u32,
     _max_bytes: usize,
+    _allow_truncate: bool,
 ) -> Result<HttpRawResponse, String> {
     Err("HTTP client is only implemented on Windows and Linux".to_string())
+}
+
+/// 余额查询专用：禁用重定向、拒绝非本机明文 HTTP、保留状态码与响应体，且错误文案仅暴露 host
+pub fn get_response_no_redirect(
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout_secs: u32,
+    max_bytes: usize,
+) -> Result<HttpRawResponse, String> {
+    request_no_redirect("GET", url, headers, None, timeout_secs, max_bytes, false)
+}
+
+/// 接口连通性与真实对话测试专用：POST JSON，禁用重定向与非本机明文 HTTP，保留状态码与响应体
+pub fn post_json_no_redirect(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    timeout_secs: u32,
+    max_bytes: usize,
+) -> Result<HttpRawResponse, String> {
+    request_no_redirect("POST", url, headers, Some(body), timeout_secs, max_bytes, true)
 }
 
 /// 流式下载二进制文件到指定路径，并节流回调 `(已下载字节, 总字节数)`（支持 HTTPS 重定向）

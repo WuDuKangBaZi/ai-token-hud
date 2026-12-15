@@ -40,7 +40,7 @@ impl CodeBuddySwitcher {
         if trimmed.is_empty() {
             return String::new();
         }
-        if trimmed.ends_with("/chat/completions") {
+        if trimmed.ends_with("/chat/completions") || trimmed.ends_with("/responses") {
             trimmed.to_string()
         } else if trimmed.ends_with("/v1") || trimmed.ends_with("/v4") {
             format!("{}/chat/completions", trimmed)
@@ -305,6 +305,10 @@ mod tests {
             "https://open.bigmodel.cn/api/paas/v4/chat/completions"
         );
         assert_eq!(m_after["availableModels"][0], "glm-4.7");
+        assert_eq!(
+            CodeBuddySwitcher::normalize_chat_completions_url("https://relay.test/v1/responses"),
+            "https://relay.test/v1/responses"
+        );
 
         let _ = fs::remove_dir_all(&home);
     }

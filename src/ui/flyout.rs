@@ -493,6 +493,11 @@ fn render_today_split(app: &TokenHudApp, ui: &mut egui::Ui, t: &ThemeTokens) {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             pill_badge(ui, tname, tc, t);
                             ui.label(RichText::new(sm).size(10.8).strong().color(t.text_primary));
+                            if s.session_cost_usd > 0.0
+                                && s.subagent_cost_usd >= s.session_cost_usd * 0.99
+                            {
+                                pill_badge(ui, lang.tr("子任务", "Sub"), t.text_secondary, t);
+                            }
                             ui.label(
                                 RichText::new(format!(
                                     "{}/{} ({:.0}%)",

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 /// 基于操作系统原生文件系统事件 (Windows ReadDirectoryChangesW / Linux inotify) 的多源变更监控器
-/// 支持同时监控 CC Switch 数据库与各 AI 工具的原生会话目录 (Claude, Antigravity, Codex, Copilot, OpenCode, Gemini CLI)
+/// 支持同时监控 CC Switch 数据库与各 AI 工具的原生会话目录 (Claude, Antigravity, Codex, Copilot, OpenCode, Gemini CLI, DeepSeek Harness)
 pub struct DbWatcher {
     _watcher: Option<RecommendedWatcher>,
     pub changed: Arc<AtomicBool>,
@@ -42,8 +42,9 @@ impl DbWatcher {
             // 4. Gemini CLI 会话目录 (~/.gemini/tmp)
             push_watch_dir(home.join(".gemini").join("tmp"), true);
 
-            // 5. 原生 Codex 会话目录
+            // 5. 原生 Codex 会话目录及日志库 (~/.codex/logs_*.sqlite*)
             push_watch_dir(home.join(".codex").join("sessions"), true);
+            push_watch_dir(home.join(".codex"), false);
 
             // 6. GitHub Copilot 原生会话目录
             push_watch_dir(home.join(".copilot").join("session-state"), true);
@@ -51,6 +52,9 @@ impl DbWatcher {
             // 7. OpenCode 本地会话与数据库目录 (含 XDG_DATA_HOME / APPDATA / LOCALAPPDATA)
             push_watch_dir(home.join(".local").join("share").join("opencode"), true);
             push_watch_dir(home.join(".opencode"), true);
+
+            // 8. DeepSeek Harness 原生会话目录 (~/.dsh/sessions)
+            push_watch_dir(home.join(".dsh").join("sessions"), true);
         }
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
             && !xdg.trim().is_empty()
@@ -105,11 +109,23 @@ impl DbWatcher {
     /// 过滤需要触发同步的文件名：放行 opencode.db 与 opencode.db-wal，严禁放行 -shm（防止只读连接自触发）
     pub(crate) fn is_relevant_watched_file(path: &Path) -> bool {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some(".codex")
+        {
+            return name.starts_with("logs_")
+                && (name.ends_with(".sqlite") || name.ends_with(".sqlite-wal"));
+        }
         name.starts_with("cc-switch.db")
             || name == "opencode.db"
             || name == "opencode.db-wal"
+            || (name.starts_with("logs_")
+                && (name.ends_with(".sqlite") || name.ends_with(".sqlite-wal")))
             || name.ends_with(".jsonl")
             || name.ends_with(".zst")
+            || name.ends_with(".zstd")
             || name.ends_with(".json")
             || name.ends_with(".yaml")
     }
@@ -168,7 +184,12 @@ mod tests {
     fn test_opencode_wal_triggers_and_shm_ignored() {
         assert!(DbWatcher::is_relevant_watched_file(Path::new("/tmp/opencode.db")));
         assert!(DbWatcher::is_relevant_watched_file(Path::new("/tmp/opencode.db-wal")));
+        assert!(DbWatcher::is_relevant_watched_file(Path::new("/tmp/session.v4.jsonl.zstd")));
         assert!(!DbWatcher::is_relevant_watched_file(Path::new("/tmp/opencode.db-shm")));
+        assert!(DbWatcher::is_relevant_watched_file(Path::new("/home/u/.codex/logs_2.sqlite")));
+        assert!(DbWatcher::is_relevant_watched_file(Path::new("/home/u/.codex/logs_2.sqlite-wal")));
+        assert!(!DbWatcher::is_relevant_watched_file(Path::new("/home/u/.codex/logs_2.sqlite-shm")));
+        assert!(!DbWatcher::is_relevant_watched_file(Path::new("/home/u/.codex/.codex-global-state.json")));
 
         let temp_dir = std::env::temp_dir().join(format!(
             "ai_token_hud_watcher_wal_test_{}",

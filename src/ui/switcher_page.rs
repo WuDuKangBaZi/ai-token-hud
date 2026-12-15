@@ -19,6 +19,49 @@ pub fn tool_accent_color(tool: SwitchTool) -> Color32 {
     }
 }
 
+pub(crate) fn render_api_test_result(
+    ui: &mut egui::Ui,
+    res: &crate::switcher::ApiTestOutcome,
+    lang: crate::i18n::Lang,
+    t: &ThemeTokens,
+) {
+    let col = if res.ok { t.success } else { t.danger };
+    let status_txt = match res.status {
+        Some(code) => format!("HTTP {} · {} ms · {}", code, res.elapsed_ms, res.protocol.label()),
+        None => format!("{} ms · {}", res.elapsed_ms, res.protocol.label()),
+    };
+    let detail_txt = if res.ok {
+        format!("{}: {}", lang.tr("回复", "Reply"), res.reply_preview)
+    } else {
+        format!(
+            "{}: {}",
+            lang.tr("错误", "Error"),
+            res.error.as_deref().unwrap_or(lang.tr("未知错误", "Unknown error"))
+        )
+    };
+    let tip = if res.endpoint_url.is_empty() {
+        detail_txt.clone()
+    } else {
+        format!("{}\n{}", res.endpoint_url, detail_txt)
+    };
+
+    Frame::none()
+        .fill(theme::with_alpha(col, 18))
+        .stroke(Stroke::new(1.0, theme::with_alpha(col, 100)))
+        .rounding(Rounding::same(t.control_rounding))
+        .inner_margin(Margin::symmetric(8.0, 5.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.y = 3.0;
+                pill_badge(ui, &status_txt, col, t);
+                ui.label(RichText::new(&detail_txt).size(10.8).color(col))
+                    .on_hover_text(tip);
+            });
+        });
+}
+
 /// 导航页 6：本地配置文件直连切换器（仅展示本机已安装的受支持工具）
 pub fn render_switcher_page(
     app: &mut TokenHudApp,
@@ -353,6 +396,8 @@ pub fn render_switcher_page(
                 }
                 if live.is_official {
                     pill_badge(ui, lang.tr("官方 / OAuth", "Official / OAuth"), t.accent, t);
+                } else if live.has_official_oauth {
+                    pill_badge(ui, lang.tr("保留官方登录", "Official Login Kept"), t.accent, t);
                 }
                 if live.has_api_key {
                     pill_badge(ui, lang.tr("已配置 Key", "Key Set"), t.cost_gold, t);
@@ -456,6 +501,7 @@ pub fn render_switcher_page(
     let mut promote_req: Option<String> = None;
     let mut delete_req: Option<(String, bool)> = None;
     let mut probe_req: Option<(String, String)> = None;
+    let mut api_test_req: Option<ProviderProfile> = None;
 
     for p in &profiles {
         let is_active = active_id.as_deref() == Some(p.id.as_str());
@@ -486,7 +532,12 @@ pub fn render_switcher_page(
                             pill_badge(ui, lang.tr("当前启用", "ACTIVE"), t.success, t);
                         }
                         if p.is_official {
-                            pill_badge(ui, lang.tr("官方直连", "OFFICIAL"), t.accent, t);
+                            let official_lbl = if p.tool == SwitchTool::Codex && !p.base_url.trim().is_empty() {
+                                lang.tr("官方转发", "OFFICIAL PROXY")
+                            } else {
+                                lang.tr("官方直连", "OFFICIAL")
+                            };
+                            pill_badge(ui, official_lbl, t.accent, t);
                         }
                         if is_shared {
                             pill_badge(ui, lang.tr("共享接口", "Shared Key"), t.purple, t);
@@ -498,6 +549,57 @@ pub fn render_switcher_page(
                                 _ => lang.tr("手动", "Manual"),
                             };
                             pill_badge(ui, src_label, t.text_muted, t);
+                        }
+                        if !p.is_official {
+                            let api_badge: Option<&str> = match p.tool {
+                                SwitchTool::Codex => Some(if p.codex_wire_api.trim() == "chat" {
+                                    "Chat"
+                                } else {
+                                    "Responses"
+                                }),
+                                SwitchTool::OpenCode => match p.opencode_npm.trim() {
+                                    "@ai-sdk/openai" => Some("Responses"),
+                                    "@ai-sdk/openai-compatible" | "" => Some("Chat"),
+                                    "@ai-sdk/anthropic" => Some("Anthropic"),
+                                    "@ai-sdk/google" => Some("Gemini"),
+                                    other => Some(other),
+                                },
+                                SwitchTool::Qwen => Some(
+                                    if crate::switcher::hub::normalize_qwen_wire_api(&p.qwen_wire_api)
+                                        == "responses"
+                                    {
+                                        "Responses"
+                                    } else {
+                                        "Chat"
+                                    },
+                                ),
+                                SwitchTool::Kimi => match p.kimi_provider_type.trim() {
+                                    "openai_responses" => Some("Responses"),
+                                    "openai_legacy" | "" => Some("Chat"),
+                                    other => Some(other),
+                                },
+                                SwitchTool::OpenClaw => match p.openclaw_api_type.trim() {
+                                    "openai-responses" => Some("Responses"),
+                                    "openai-completions" | "" => Some("Chat"),
+                                    other => Some(other),
+                                },
+                                _ => None,
+                            };
+                            if let Some(badge) = api_badge {
+                                let badge_col = if badge == "Responses" {
+                                    t.accent
+                                } else {
+                                    t.text_muted
+                                };
+                                pill_badge(ui, badge, badge_col, t);
+                            }
+                            if p.tool == SwitchTool::Codex {
+                                if p.codex_use_bearer_token {
+                                    pill_badge(ui, lang.tr("保留官方登录", "Keep OAuth"), t.success, t);
+                                } else {
+                                    pill_badge(ui, "auth.json", t.text_dim, t);
+                                }
+                            }
                         }
                     });
 
@@ -554,6 +656,40 @@ pub fn render_switcher_page(
                             .clicked()
                         {
                             promote_req = Some(p.id.clone());
+                        }
+
+                        let can_api_test = !p.base_url.trim().is_empty()
+                            || (p.is_official
+                                && crate::switcher::models::default_official_base_url(p.tool)
+                                    .is_some());
+                        if can_api_test {
+                            let testing_api = app.switcher_api_testing_ids.contains(&p.id);
+                            let test_lbl = if testing_api {
+                                lang.tr("测试中...", "Testing...")
+                            } else {
+                                lang.tr("测试", "Test")
+                            };
+                            if !testing_api
+                                && icons::action_button(
+                                    ui,
+                                    Icon::Sparkles,
+                                    test_lbl,
+                                    t.purple,
+                                    t.input_bg,
+                                    t.row_hover,
+                                    t.border_subtle,
+                                    t.control_rounding,
+                                )
+                                .on_hover_text(lang.tr(
+                                    "发送「你好」测试当前渠道接口与模型是否可用",
+                                    "Send \"你好\" to test this provider's endpoint and model",
+                                ))
+                                .clicked()
+                            {
+                                api_test_req = Some(p.clone());
+                            } else if testing_api {
+                                pill_badge(ui, test_lbl, t.purple, t);
+                            }
                         }
 
                         if !p.is_official && !p.base_url.trim().is_empty() {
@@ -684,6 +820,11 @@ pub fn render_switcher_page(
                     );
                 });
 
+                if let Some(api_res) = app.switcher_api_test_results.get(&p.id) {
+                    ui.add_space(4.0);
+                    render_api_test_result(ui, api_res, lang, t);
+                }
+
                 if !p.notes.is_empty() {
                     ui.add_space(3.0);
                     ui.label(RichText::new(&p.notes).size(10.5).color(t.text_dim));
@@ -735,6 +876,9 @@ pub fn render_switcher_page(
     }
     if let Some((pid, url)) = probe_req {
         app.trigger_provider_probe(pid, url, root_ctx);
+    }
+    if let Some(profile) = api_test_req {
+        app.trigger_profile_card_api_test(&profile, root_ctx);
     }
 }
 
@@ -805,12 +949,18 @@ fn render_editor_card(
                             app.switcher_editor.extra_provider_key = preset.id.to_string();
                             app.switcher_editor.kimi_provider_type = preset.kimi_type.to_string();
                             app.switcher_editor.openclaw_api_type = preset.openclaw_api.to_string();
+                            app.switcher_editor.qwen_wire_api.clear();
+                            if tool == SwitchTool::OpenCode {
+                                app.switcher_editor.opencode_npm =
+                                    "@ai-sdk/openai-compatible".to_string();
+                            }
                         }
                     }
                 });
                 ui.add_space(5.0);
             }
         }
+        let mut trigger_api_test = false;
         egui::Grid::new("switcher_editor_grid")
             .num_columns(2)
             .spacing([10.0, 6.0])
@@ -823,12 +973,23 @@ fn render_editor_card(
                 );
                 ui.end_row();
 
-                if !app.switcher_editor.is_official {
-                    ui.label(RichText::new("Base URL:").size(11.5).color(t.text_secondary));
+                if !app.switcher_editor.is_official || tool == SwitchTool::Codex {
+                    let (url_label, url_hint) = if app.switcher_editor.is_official {
+                        (
+                            lang.tr("转发地址 (可选):", "Forward URL (opt):"),
+                            lang.tr(
+                                "留空直连官方；填写则保留官方登录并写入 openai_base_url",
+                                "Leave empty for official direct; set to forward via openai_base_url",
+                            ),
+                        )
+                    } else {
+                        ("Base URL:", "https://api.example.com")
+                    };
+                    ui.label(RichText::new(url_label).size(11.5).color(t.text_secondary));
                     ui.add(
                         egui::TextEdit::singleline(&mut app.switcher_editor.base_url)
                             .desired_width(380.0)
-                            .hint_text("https://api.example.com"),
+                            .hint_text(url_hint),
                     );
                     ui.end_row();
                 }
@@ -919,15 +1080,34 @@ fn render_editor_card(
                         ui.end_row();
                     }
                     SwitchTool::Codex if !app.switcher_editor.is_official => {
-                        ui.label(RichText::new("Codex Provider / Wire:").size(11.0).color(t.text_muted));
+                        ui.label(
+                            RichText::new(lang.tr("Provider / 接口类型:", "Provider / Wire API:"))
+                                .size(11.0)
+                                .color(t.text_muted),
+                        );
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.switcher_editor.codex_provider_key)
                                     .desired_width(120.0)
                                     .hint_text("custom"),
                             );
-                            for w in ["responses", "chat"] {
-                                if pill_tab(ui, app.switcher_editor.codex_wire_api == w, w, t).clicked() {
+                            for (w, tip) in [
+                                (
+                                    "responses",
+                                    lang.tr("Responses API (/v1/responses)", "Responses API (/v1/responses)"),
+                                ),
+                                (
+                                    "chat",
+                                    lang.tr(
+                                        "标准 Chat Completions (/v1/chat/completions)",
+                                        "Standard Chat Completions (/v1/chat/completions)",
+                                    ),
+                                ),
+                            ] {
+                                if pill_tab(ui, app.switcher_editor.codex_wire_api == w, w, t)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
                                     app.switcher_editor.codex_wire_api = w.to_string();
                                 }
                             }
@@ -935,13 +1115,13 @@ fn render_editor_card(
                                 .changed()
                             {}
                             ui.label(
-                                RichText::new("Bearer Token")
+                                RichText::new(lang.tr("保留官方登录 (Bearer)", "Keep Official Login (Bearer)"))
                                     .size(10.8)
                                     .color(t.text_muted),
                             )
                             .on_hover_text(lang.tr(
-                                "开启后将 Key 写入 config.toml 的 experimental_bearer_token，不修改 auth.json 中的 ChatGPT OAuth",
-                                "Write key to experimental_bearer_token in config.toml so auth.json OAuth tokens remain untouched",
+                                "开启后将 Key 写入 config.toml 的 experimental_bearer_token，保留并恢复 auth.json 中的 ChatGPT OAuth；关闭则写入 auth.json 的 OPENAI_API_KEY",
+                                "Write key to experimental_bearer_token in config.toml and preserve/restore ChatGPT OAuth in auth.json; turn off to write OPENAI_API_KEY in auth.json",
                             ));
                         });
                         ui.end_row();
@@ -997,18 +1177,101 @@ fn render_editor_card(
                         ui.end_row();
                     }
                     SwitchTool::OpenCode if !app.switcher_editor.is_official => {
-                        ui.label(RichText::new("Provider Key / NPM:").size(11.0).color(t.text_muted));
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut app.switcher_editor.opencode_provider_key)
-                                    .desired_width(130.0)
-                                    .hint_text("custom"),
-                            );
+                        ui.label(RichText::new("Provider Key:").size(11.0).color(t.text_muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.switcher_editor.opencode_provider_key)
+                                .desired_width(180.0)
+                                .hint_text("custom"),
+                        );
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new(lang.tr("接口类型 (NPM):", "API Type (NPM):"))
+                                .size(11.0)
+                                .color(t.text_muted),
+                        );
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                for (lbl, npm_pkg, tip) in [
+                                    (
+                                        "Chat",
+                                        "@ai-sdk/openai-compatible",
+                                        "/v1/chat/completions (@ai-sdk/openai-compatible)",
+                                    ),
+                                    (
+                                        "Responses",
+                                        "@ai-sdk/openai",
+                                        "/v1/responses (@ai-sdk/openai)",
+                                    ),
+                                    (
+                                        "Anthropic",
+                                        "@ai-sdk/anthropic",
+                                        "/v1/messages (@ai-sdk/anthropic)",
+                                    ),
+                                    (
+                                        "Gemini",
+                                        "@ai-sdk/google",
+                                        "/v1beta (@ai-sdk/google)",
+                                    ),
+                                ] {
+                                    if pill_tab(
+                                        ui,
+                                        app.switcher_editor.opencode_npm.trim() == npm_pkg,
+                                        lbl,
+                                        t,
+                                    )
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                    {
+                                        app.switcher_editor.opencode_npm = npm_pkg.to_string();
+                                    }
+                                }
+                            });
+                            ui.add_space(3.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.switcher_editor.opencode_npm)
-                                    .desired_width(220.0)
+                                    .desired_width(240.0)
                                     .hint_text("@ai-sdk/openai-compatible"),
                             );
+                        });
+                        ui.end_row();
+                    }
+                    SwitchTool::Qwen if !app.switcher_editor.is_official => {
+                        ui.label(
+                            RichText::new(lang.tr("接口类型:", "API Type:"))
+                                .size(11.0)
+                                .color(t.text_muted),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let cur_qw = crate::switcher::hub::normalize_qwen_wire_api(
+                                &app.switcher_editor.qwen_wire_api,
+                            );
+                            for (qw_val, qw_lbl, qw_tip) in [
+                                (
+                                    "",
+                                    "Chat",
+                                    lang.tr(
+                                        "标准 Chat Completions (/v1/chat/completions)",
+                                        "Standard Chat Completions (/v1/chat/completions)",
+                                    ),
+                                ),
+                                (
+                                    "responses",
+                                    "Responses",
+                                    lang.tr(
+                                        "Responses API (/v1/responses，写入 wireApi: responses)",
+                                        "Responses API (/v1/responses, writes wireApi: responses)",
+                                    ),
+                                ),
+                            ] {
+                                if pill_tab(ui, cur_qw == qw_val, qw_lbl, t)
+                                    .on_hover_text(qw_tip)
+                                    .clicked()
+                                {
+                                    app.switcher_editor.qwen_wire_api = qw_val.to_string();
+                                }
+                            }
                         });
                         ui.end_row();
                     }
@@ -1020,8 +1283,17 @@ fn render_editor_card(
                                     .desired_width(110.0)
                                     .hint_text("custom"),
                             );
-                            for kt in ["openai_legacy", "kimi", "openai", "anthropic"] {
-                                if pill_tab(ui, app.switcher_editor.kimi_provider_type == kt, kt, t).clicked() {
+                            for (kt, tip) in [
+                                ("openai_legacy", "/v1/chat/completions (openai_legacy)"),
+                                ("openai_responses", "/v1/responses (openai_responses)"),
+                                ("kimi", "Kimi Coding native"),
+                                ("openai", "OpenAI provider type"),
+                                ("anthropic", "/v1/messages (anthropic)"),
+                            ] {
+                                if pill_tab(ui, app.switcher_editor.kimi_provider_type == kt, kt, t)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
                                     app.switcher_editor.kimi_provider_type = kt.to_string();
                                 }
                             }
@@ -1036,13 +1308,16 @@ fn render_editor_card(
                                     .desired_width(105.0)
                                     .hint_text("custom"),
                             );
-                            for api_t in [
-                                "openai-completions",
-                                "openai-responses",
-                                "anthropic-messages",
-                                "google-generative-ai",
+                            for (api_t, tip) in [
+                                ("openai-completions", "/v1/chat/completions"),
+                                ("openai-responses", "/v1/responses"),
+                                ("anthropic-messages", "/v1/messages"),
+                                ("google-generative-ai", "/v1beta"),
                             ] {
-                                if pill_tab(ui, app.switcher_editor.openclaw_api_type == api_t, api_t, t).clicked() {
+                                if pill_tab(ui, app.switcher_editor.openclaw_api_type == api_t, api_t, t)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
                                     app.switcher_editor.openclaw_api_type = api_t.to_string();
                                 }
                             }
@@ -1083,7 +1358,46 @@ fn render_editor_card(
                         .desired_width(380.0),
                 );
                 ui.end_row();
+
+                ui.label(RichText::new(lang.tr("接口测试:", "API Test:")).size(11.0).color(t.text_muted));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.switcher_editor.test_prompt)
+                            .desired_width(220.0)
+                            .hint_text(crate::switcher::DEFAULT_API_TEST_PROMPT),
+                    );
+                    if app.switcher_editor.is_testing_api {
+                        pill_badge(ui, lang.tr("测试中...", "Testing..."), t.purple, t);
+                    } else if icons::action_button(
+                        ui,
+                        Icon::Sparkles,
+                        lang.tr("测试接口", "Test API"),
+                        t.purple,
+                        theme::with_alpha(t.purple, 22),
+                        t.row_hover,
+                        t.purple,
+                        t.control_rounding,
+                    )
+                    .on_hover_text(lang.tr(
+                        "按当前选择的接口类型与模型发送测试消息（默认「你好」）",
+                        "Send test prompt (default \"你好\") using selected protocol and model",
+                    ))
+                    .clicked()
+                    {
+                        trigger_api_test = true;
+                    }
+                });
+                ui.end_row();
             });
+
+        if trigger_api_test {
+            app.trigger_profile_editor_api_test(root_ctx);
+        }
+
+        if let Some(api_res) = &app.switcher_editor.api_test_result {
+            ui.add_space(5.0);
+            render_api_test_result(ui, api_res, lang, t);
+        }
 
         if let Some((ok, msg)) = &app.switcher_editor.fetch_models_status {
             ui.add_space(5.0);

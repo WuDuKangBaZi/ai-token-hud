@@ -382,8 +382,19 @@ impl SessionHealthSnapshot {
                     .push(RequestTag::Burst);
             }
 
-            // 仅主链参与上下文膨胀、缓存断层与 TTL 倒计时检测
+            // 仅主链参与上下文膨胀、缓存断层与 TTL 倒计时检测；纯子任务会话仍回填基础上下文占用
             if is_sub {
+                if sess.main_model.is_empty() {
+                    let ctx_tok = r.input_tokens + r.cache_read_tokens + r.cache_creation_tokens;
+                    let win = escalate_context_window(model_context_window(&r.model), ctx_tok);
+                    sess.latest_context_tokens = ctx_tok;
+                    sess.effective_window = win;
+                    sess.context_pct = if win > 0 {
+                        ((ctx_tok as f64 / win as f64) * 100.0) as f32
+                    } else {
+                        0.0
+                    };
+                }
                 continue;
             }
 

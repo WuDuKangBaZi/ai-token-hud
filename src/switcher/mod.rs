@@ -1,3 +1,4 @@
+pub mod api_test;
 pub mod balance;
 pub mod claude;
 pub mod codebuddy;
@@ -13,6 +14,7 @@ pub mod opencode;
 pub mod presets;
 pub mod qwen;
 
+pub use api_test::{ApiTestOutcome, ApiTestProtocol, ApiTestRequest, DEFAULT_API_TEST_PROMPT};
 pub use balance::{BalanceOutcome, BalanceQueryMode, RelaySiteKind};
 pub use hub::{ApiKeyEndpoint, ApiProtocol, ToolDeploymentOverride};
 
@@ -110,6 +112,10 @@ fn default_codex_wire_api() -> String {
     "responses".to_string()
 }
 
+fn default_codex_use_bearer_token() -> bool {
+    true
+}
+
 fn default_opencode_npm() -> String {
     "@ai-sdk/openai-compatible".to_string()
 }
@@ -160,7 +166,7 @@ pub struct ProviderProfile {
     pub codex_provider_key: String,
     #[serde(default = "default_codex_wire_api")]
     pub codex_wire_api: String,
-    #[serde(default)]
+    #[serde(default = "default_codex_use_bearer_token")]
     pub codex_use_bearer_token: bool,
 
     // OpenCode 专属配置字段
@@ -178,6 +184,8 @@ pub struct ProviderProfile {
     pub kimi_provider_type: String,
     #[serde(default = "default_openclaw_api_type")]
     pub openclaw_api_type: String,
+    #[serde(default)]
+    pub qwen_wire_api: String,
 }
 
 impl ProviderProfile {
@@ -200,13 +208,14 @@ impl ProviderProfile {
             claude_haiku_model: String::new(),
             codex_provider_key: default_codex_provider_key(),
             codex_wire_api: default_codex_wire_api(),
-            codex_use_bearer_token: false,
+            codex_use_bearer_token: default_codex_use_bearer_token(),
             opencode_provider_key: String::new(),
             opencode_npm: default_opencode_npm(),
             extra_models: Vec::new(),
             extra_provider_key: String::new(),
             kimi_provider_type: default_kimi_provider_type(),
             openclaw_api_type: default_openclaw_api_type(),
+            qwen_wire_api: String::new(),
         }
     }
 }
@@ -305,6 +314,7 @@ pub struct LiveConfigSnapshot {
     pub model: Option<String>,
     pub has_api_key: bool,
     pub is_official: bool,
+    pub has_official_oauth: bool,
     pub local_proxy_detected: bool,
     pub summary: String,
 }
@@ -318,6 +328,7 @@ impl LiveConfigSnapshot {
             model: None,
             has_api_key: false,
             is_official: false,
+            has_official_oauth: false,
             local_proxy_detected: false,
             summary: String::new(),
         }

@@ -48,6 +48,8 @@ pub fn provider_display<'a>(lang: Lang, canonical_provider: &'a str) -> &'a str 
         "百度文心一言" => "Baidu ERNIE",
         "腾讯混元" => "Tencent Hunyuan",
         "零一万物 Yi" => "01.AI Yi",
+        "阶跃 StepFun" => "StepFun",
+        "小米 MiMo" => "Xiaomi MiMo",
         other => other,
     }
 }

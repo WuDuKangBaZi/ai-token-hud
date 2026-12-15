@@ -91,6 +91,8 @@ fn provider_sort_rank(provider: &str) -> usize {
         "腾讯混元" => 13,
         "零一万物 Yi" => 14,
         "Cohere" => 15,
+        "阶跃 StepFun" => 16,
+        "小米 MiMo" => 17,
         _ => 100,
     }
 }
@@ -138,6 +140,96 @@ fn clean_release_date(rd: Option<&str>) -> Option<&str> {
     rd.map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse::<u32>().ok()
+}
+
+fn is_valid_ymd(year: u32, month: u32, day: u32) -> bool {
+    (2018..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn normalize_release_date(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let b = trimmed.as_bytes();
+    if b.len() >= 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && let (Some(y), Some(m), Some(d)) = (
+            parse_ascii_u32(&b[0..4]),
+            parse_ascii_u32(&b[5..7]),
+            parse_ascii_u32(&b[8..10]),
+        )
+        && (1..=12).contains(&m)
+        && (1..=31).contains(&d)
+        && y > 0
+    {
+        return Some(trimmed[..10].to_string());
+    }
+    if b.len() >= 7
+        && b[4] == b'-'
+        && (b.len() == 7 || !b[7].is_ascii_digit())
+        && let (Some(y), Some(m)) = (parse_ascii_u32(&b[0..4]), parse_ascii_u32(&b[5..7]))
+        && (1..=12).contains(&m)
+        && y > 0
+    {
+        return Some(trimmed[..7].to_string());
+    }
+    Some(trimmed.to_string())
+}
+
+fn unix_ts_to_date_string(ts: i64) -> Option<String> {
+    if ts <= 0 {
+        return None;
+    }
+    let secs = if ts > 1_000_000_000_000 { ts / 1000 } else { ts };
+    if !(1_514_764_800..=4_102_444_800).contains(&secs) {
+        return None;
+    }
+    chrono::DateTime::from_timestamp(secs, 0).map(|dt| dt.format("%Y-%m-%d").to_string())
+}
+
+fn infer_release_date_from_id(id: &str) -> Option<String> {
+    let b = id.as_bytes();
+    for i in 0..b.len() {
+        if i > 0 && b[i - 1].is_ascii_digit() {
+            continue;
+        }
+        if i + 10 <= b.len()
+            && b[i + 4] == b'-'
+            && b[i + 7] == b'-'
+            && (i + 10 == b.len() || !b[i + 10].is_ascii_digit())
+            && let (Some(y), Some(m), Some(d)) = (
+                parse_ascii_u32(&b[i..i + 4]),
+                parse_ascii_u32(&b[i + 5..i + 7]),
+                parse_ascii_u32(&b[i + 8..i + 10]),
+            )
+            && (2020..=2035).contains(&y)
+            && is_valid_ymd(y, m, d)
+        {
+            return Some(format!("{:04}-{:02}-{:02}", y, m, d));
+        }
+        if i + 8 <= b.len()
+            && (i + 8 == b.len() || !b[i + 8].is_ascii_digit())
+            && let (Some(y), Some(m), Some(d)) = (
+                parse_ascii_u32(&b[i..i + 4]),
+                parse_ascii_u32(&b[i + 4..i + 6]),
+                parse_ascii_u32(&b[i + 6..i + 8]),
+            )
+            && (2020..=2035).contains(&y)
+            && is_valid_ymd(y, m, d)
+        {
+            return Some(format!("{:04}-{:02}-{:02}", y, m, d));
+        }
+    }
+    None
+}
+
 fn cmp_release_date_desc(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
     match (a, b) {
         (Some(da), Some(db)) => db.cmp(da),
@@ -150,6 +242,7 @@ fn cmp_release_date_desc(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering
 /// 为内置离线模型补充已知发布日期 (YYYY-MM-DD)，确保无网络或离线模式下最新模型同样靠前显示
 fn builtin_release_date(id: &str) -> Option<&'static str> {
     match id {
+        "gpt-6.3-astra" => Some("2026-11-19"),
         "gemini-4-neon" => Some("2026-11-18"),
         "gpt-6.2-astra" | "gpt-6.2-sol" => Some("2026-11-17"),
         "gemini-4-hydrogen" => Some("2026-11-12"),
@@ -265,7 +358,9 @@ impl CatalogStore {
                 id: id.to_string(),
                 provider: provider.to_string(),
                 price,
-                release_date: builtin_release_date(id).map(str::to_string),
+                release_date: builtin_release_date(id)
+                    .map(str::to_string)
+                    .or_else(|| infer_release_date_from_id(id)),
                 from_online: false,
                 context_window: Some(builtin_context_window(id)),
             })
@@ -280,14 +375,14 @@ impl CatalogStore {
         let (source, updated_at, updated_ts) = if let Some(cat) = online {
             for m in &cat.models {
                 let norm = normalize_model_id(&m.id);
-                if norm.is_empty() {
+                if norm.is_empty() || norm.contains('/') || is_non_chat_model(&norm) {
                     continue;
                 }
                 online_count += 1;
                 if let Some(&idx) = id_to_idx.get(&norm) {
                     merged_list[idx].price = m.price.clone();
-                    if let Some(rd) = clean_release_date(m.release_date.as_deref()) {
-                        merged_list[idx].release_date = Some(rd.to_string());
+                    if let Some(rd) = normalize_release_date(m.release_date.as_deref()) {
+                        merged_list[idx].release_date = Some(rd);
                     }
                     if let Some(cw) = m.context_window.filter(|&w| w > 0) {
                         merged_list[idx].context_window = Some(cw);
@@ -296,9 +391,12 @@ impl CatalogStore {
                 } else {
                     let mut entry = m.clone();
                     entry.id = norm.clone();
-                    entry.release_date = clean_release_date(m.release_date.as_deref())
-                        .map(str::to_string)
-                        .or_else(|| builtin_release_date(&norm).map(str::to_string));
+                    if let Some(canon) = canonical_provider_for_model(&norm) {
+                        entry.provider = canon.to_string();
+                    }
+                    entry.release_date = normalize_release_date(m.release_date.as_deref())
+                        .or_else(|| builtin_release_date(&norm).map(str::to_string))
+                        .or_else(|| infer_release_date_from_id(&norm));
                     entry.from_online = true;
                     id_to_idx.insert(norm, merged_list.len());
                     merged_list.push(entry);
@@ -605,8 +703,85 @@ fn is_non_chat_model(id_lower: &str) -> bool {
         "search-preview",
         "computer-use-preview",
         "codex-mini-latest",
+        "-asr",
+        "imagine-video",
     ];
     NOISE_KEYWORDS.iter().any(|k| id_lower.contains(k))
+}
+
+fn is_hunyuan_model_id(norm: &str) -> bool {
+    norm.starts_with("hunyuan")
+        || norm.starts_with("hy-")
+        || (norm.starts_with("hy") && norm.as_bytes().get(2).is_some_and(u8::is_ascii_digit))
+}
+
+/// 根据规范化后的模型 ID 推断其原厂归属，防止多模型聚合渠道/转售商抢占模型厂商名
+fn canonical_provider_for_model(norm: &str) -> Option<&'static str> {
+    if norm.starts_with("claude") {
+        Some("Anthropic Claude")
+    } else if norm.starts_with("gpt")
+        || norm.starts_with("o1")
+        || norm.starts_with("o3")
+        || norm.starts_with("o4")
+        || norm.starts_with("chatgpt")
+        || norm.starts_with("codex")
+    {
+        Some("OpenAI")
+    } else if norm.starts_with("gemini")
+        || norm.starts_with("gemma")
+        || norm.starts_with("deep-research")
+        || norm.starts_with("learnlm")
+    {
+        Some("Google Gemini")
+    } else if norm.starts_with("deepseek") {
+        Some("DeepSeek")
+    } else if norm.starts_with("qwen") || norm.starts_with("qwq") || norm.starts_with("qvq") {
+        Some("阿里通义千问")
+    } else if norm.starts_with("kimi") || norm.starts_with("moonshot") {
+        Some("月之暗面 Kimi")
+    } else if norm.starts_with("glm") || norm.starts_with("zai-glm") || norm.starts_with("codegeex") {
+        Some("智谱 GLM")
+    } else if norm.starts_with("grok") {
+        Some("xAI Grok")
+    } else if norm.starts_with("minimax") || norm.starts_with("abab") {
+        Some("MiniMax 海螺")
+    } else if norm.starts_with("mistral")
+        || norm.starts_with("ministral")
+        || norm.starts_with("codestral")
+        || norm.starts_with("magistral")
+        || norm.starts_with("mixtral")
+        || norm.starts_with("pixtral")
+        || norm.starts_with("devstral")
+        || norm.starts_with("mathstral")
+    {
+        Some("Mistral AI")
+    } else if norm.starts_with("exaone") || norm.starts_with("k-exaone") {
+        Some("LG EXAONE")
+    } else if norm.starts_with("llama")
+        || norm.starts_with("meta-llama")
+        || norm.starts_with("muse-")
+    {
+        Some("Meta Llama")
+    } else if norm.starts_with("ernie") {
+        Some("百度文心一言")
+    } else if is_hunyuan_model_id(norm) {
+        Some("腾讯混元")
+    } else if norm.starts_with("step-") || norm.starts_with("stepaudio") {
+        Some("阶跃 StepFun")
+    } else if norm.starts_with("mimo") {
+        Some("小米 MiMo")
+    } else if norm.starts_with("yi-") {
+        Some("零一万物 Yi")
+    } else if norm.starts_with("command-")
+        || norm.starts_with("c4ai-")
+        || norm.starts_with("aya-")
+        || norm.starts_with("tiny-aya")
+        || norm.starts_with("north-")
+    {
+        Some("Cohere")
+    } else {
+        None
+    }
 }
 
 fn map_models_dev_provider(key: &str) -> Option<&'static str> {
@@ -624,6 +799,8 @@ fn map_models_dev_provider(key: &str) -> Option<&'static str> {
         "cohere" => Some("Cohere"),
         "meta" => Some("Meta Llama"),
         "tencent-tokenhub" => Some("腾讯混元"),
+        "stepfun" => Some("阶跃 StepFun"),
+        "xiaomi" => Some("小米 MiMo"),
         _ => None,
     }
 }
@@ -674,17 +851,33 @@ pub fn parse_models_dev_json(
     let mut models = Vec::new();
     let mut seen = HashSet::new();
 
-    for (prov_key, prov_data) in raw {
-        let Some(provider_label) = map_models_dev_provider(&prov_key) else {
-            continue;
-        };
+    let mut providers: Vec<(String, &'static str, ModelsDevProvider)> = raw
+        .into_iter()
+        .filter_map(|(prov_key, prov_data)| {
+            map_models_dev_provider(&prov_key).map(|label| (prov_key, label, prov_data))
+        })
+        .collect();
+    providers.sort_by(|(ka, la, _), (kb, lb, _)| {
+        provider_sort_rank(la)
+            .cmp(&provider_sort_rank(lb))
+            .then_with(|| ka.cmp(kb))
+    });
 
-        for (raw_id, m) in prov_data.models {
+    for (prov_key, provider_label, prov_data) in providers {
+        let mut prov_models: Vec<(String, ModelsDevModel)> = prov_data.models.into_iter().collect();
+        prov_models.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        for (raw_id, m) in prov_models {
             let norm = normalize_model_id(&raw_id);
-            if norm.is_empty() || is_non_chat_model(&norm) {
+            if norm.is_empty() || norm.contains('/') || is_non_chat_model(&norm) {
                 continue;
             }
-            // 过滤跨厂商转售条目，避免同一模型在错误厂商名下重复出现
+            if let Some(canon) = canonical_provider_for_model(&norm)
+                && canon != provider_label
+            {
+                continue;
+            }
+            // 对多模型聚合渠道启用正向白名单，避免转售条目落入错误厂商
             if prov_key == "alibaba"
                 && !norm.starts_with("qwen")
                 && !norm.starts_with("qwq")
@@ -692,11 +885,7 @@ pub fn parse_models_dev_json(
             {
                 continue;
             }
-            if prov_key == "mistral"
-                && (norm.starts_with("deepseek")
-                    || norm.starts_with("glm")
-                    || norm.starts_with("zai-"))
-            {
+            if prov_key == "tencent-tokenhub" && !is_hunyuan_model_id(&norm) {
                 continue;
             }
 
@@ -725,6 +914,9 @@ pub fn parse_models_dev_json(
                 .and_then(|l| l.context)
                 .filter(|&w| w > 0);
 
+            let release_date = normalize_release_date(m.release_date.as_deref())
+                .or_else(|| infer_release_date_from_id(&norm));
+
             models.push(CatalogModel {
                 id: norm,
                 provider: provider_label.to_string(),
@@ -735,7 +927,7 @@ pub fn parse_models_dev_json(
                     cache_read: round_price(cost.cache_read.unwrap_or(0.0)),
                     cache_write: round_price(cost.cache_write.unwrap_or(0.0)),
                 },
-                release_date: m.release_date,
+                release_date,
                 from_online: true,
                 context_window,
             });
@@ -774,6 +966,8 @@ fn map_openrouter_prefix(prefix: &str) -> Option<&'static str> {
         "baidu" => Some("百度文心一言"),
         "tencent" => Some("腾讯混元"),
         "lgai" | "lgai-exaone" => Some("LG EXAONE"),
+        "stepfun" => Some("阶跃 StepFun"),
+        "xiaomi" => Some("小米 MiMo"),
         _ => None,
     }
 }
@@ -788,6 +982,8 @@ struct OpenRouterModel {
     id: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    created: Option<i64>,
     #[serde(default)]
     pricing: Option<OpenRouterPricing>,
     #[serde(default)]
@@ -842,7 +1038,12 @@ pub fn parse_openrouter_json(
             continue;
         };
         let norm = normalize_model_id(raw_model);
-        if norm.is_empty() || is_non_chat_model(&norm) {
+        if norm.is_empty() || norm.contains('/') || is_non_chat_model(&norm) {
+            continue;
+        }
+        if let Some(canon) = canonical_provider_for_model(&norm)
+            && canon != provider_label
+        {
             continue;
         }
         let Some(pricing) = item.pricing else {
@@ -874,6 +1075,11 @@ pub fn parse_openrouter_json(
             clean_name.to_string()
         };
 
+        let release_date = item
+            .created
+            .and_then(unix_ts_to_date_string)
+            .or_else(|| infer_release_date_from_id(&norm));
+
         models.push(CatalogModel {
             id: norm,
             provider: provider_label.to_string(),
@@ -884,7 +1090,7 @@ pub fn parse_openrouter_json(
                 cache_read: cr,
                 cache_write: cw,
             },
-            release_date: None,
+            release_date,
             from_online: true,
             context_window: item.context_length.filter(|&w| w > 0),
         });
@@ -969,7 +1175,7 @@ mod tests {
                 "models": {
                     "claude-fable-5-2": {
                         "name": "Claude Fable 5.2",
-                        "release_date": "2026-11-09",
+                        "release_date": "2026-11-09T08:00:00Z",
                         "cost": { "input": 8.0, "output": 40.0, "cache_read": 0.2, "cache_write": 10.0 }
                     }
                 }
@@ -1003,6 +1209,8 @@ mod tests {
         assert!(!cat.models.iter().any(|m| m.id.contains("embedding") || m.id == "kimi-k3" || m.id == "foo-1"));
         let t0 = cat.models.iter().find(|m| m.id == "gpt-test-0").unwrap();
         assert_eq!((t0.price.cache_read, t0.price.cache_write), (0.0, 0.0));
+        let fable = cat.models.iter().find(|m| m.id == "claude-fable-5-2").unwrap();
+        assert_eq!(fable.release_date.as_deref(), Some("2026-11-09"));
     }
 
     #[test]
@@ -1015,9 +1223,16 @@ mod tests {
                 "pricing": { "prompt": "0.000002", "completion": "0.00001" }
             }));
         }
+        let neon_created = chrono::NaiveDate::from_ymd_opt(2026, 11, 18)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
         data.push(serde_json::json!({
             "id": "google/gemini-4-neon",
             "name": "Google: Gemini 4 Neon",
+            "created": neon_created,
             "pricing": {
                 "prompt": "0.000003",
                 "completion": "0.000015",
@@ -1043,6 +1258,7 @@ mod tests {
         let neon = cat.models.iter().find(|m| m.id == "gemini-4-neon").unwrap();
         assert_eq!(neon.provider, "Google Gemini");
         assert_eq!(neon.price.display_name, "Gemini 4 Neon");
+        assert_eq!(neon.release_date.as_deref(), Some("2026-11-18"));
         assert_eq!((neon.price.input, neon.price.output, neon.price.cache_read, neon.price.cache_write), (3.0, 15.0, 0.15, 0.5));
         assert!(!cat.models.iter().any(|m| m.id.contains(":batch") || m.id == "auto"));
     }
@@ -1174,5 +1390,244 @@ mod tests {
         let pos_undated = merged.merged_list.iter().position(|m| m.id == "undated-online-model").unwrap();
         let pos_dated_old = merged.merged_list.iter().position(|m| m.id == "gpt-3.5-turbo").unwrap();
         assert!(pos_undated > pos_dated_old, "无发布日期条目应排在有日期条目之后");
+    }
+
+    #[test]
+    fn test_release_date_normalization_and_inference() {
+        assert_eq!(
+            normalize_release_date(Some("2026-11-09T08:00:00Z")).as_deref(),
+            Some("2026-11-09")
+        );
+        assert_eq!(
+            normalize_release_date(Some("2026-11-09 00:00:00")).as_deref(),
+            Some("2026-11-09")
+        );
+        assert_eq!(normalize_release_date(Some("2026-11")).as_deref(), Some("2026-11"));
+        assert_eq!(normalize_release_date(Some("   ")), None);
+        assert_eq!(normalize_release_date(None), None);
+
+        let ts_sec = chrono::NaiveDate::from_ymd_opt(2026, 11, 18)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        assert_eq!(unix_ts_to_date_string(ts_sec).as_deref(), Some("2026-11-18"));
+        assert_eq!(unix_ts_to_date_string(ts_sec * 1000).as_deref(), Some("2026-11-18"));
+        assert_eq!(unix_ts_to_date_string(0), None);
+        assert_eq!(unix_ts_to_date_string(100), None);
+        assert_eq!(unix_ts_to_date_string(9_999_999_999), None);
+
+        assert_eq!(
+            infer_release_date_from_id("gpt-4o-2024-08-06").as_deref(),
+            Some("2024-08-06")
+        );
+        assert_eq!(
+            infer_release_date_from_id("claude-3-5-sonnet-20241022").as_deref(),
+            Some("2024-10-22")
+        );
+        assert_eq!(infer_release_date_from_id("mistral-small-2603"), None);
+        assert_eq!(infer_release_date_from_id("undated-online-model"), None);
+    }
+
+    #[test]
+    fn test_models_dev_hub_resells_filtered_and_first_party_wins() {
+        let mut openai_models = serde_json::Map::new();
+        for i in 0..16 {
+            openai_models.insert(
+                format!("gpt-test-{}", i),
+                serde_json::json!({
+                    "name": format!("GPT Test {}", i),
+                    "release_date": "2026-10-01",
+                    "cost": { "input": 1.0, "output": 2.0 }
+                }),
+            );
+        }
+
+        let payload = serde_json::json!({
+            "openai": { "models": openai_models },
+            "tencent-tokenhub": {
+                "models": {
+                    "hy-mt3-plus": {
+                        "name": "Hy-MT3 Plus",
+                        "release_date": "2026-11-24",
+                        "cost": { "input": 0.07, "output": 0.29 }
+                    },
+                    "glm-5.4": {
+                        "name": "GLM-5.4 (Hub)",
+                        "release_date": "2026-11-23",
+                        "cost": { "input": 9.9, "output": 9.9 }
+                    },
+                    "step-5": {
+                        "name": "Step 5",
+                        "release_date": "2026-12-01",
+                        "cost": { "input": 1.0, "output": 4.0 }
+                    },
+                    "minimax-m4": {
+                        "name": "MiniMax-M4",
+                        "release_date": "2026-12-03",
+                        "cost": { "input": 0.5, "output": 2.0 }
+                    },
+                    "mimo-v2.6-pro": {
+                        "name": "MiMo-V2.6-Pro",
+                        "release_date": "2026-09-22",
+                        "cost": { "input": 0.5, "output": 2.0 }
+                    },
+                    "deepseek/deepseek-v4-pro": {
+                        "name": "DeepSeek V4 Pro 0813",
+                        "release_date": "2026-08-13",
+                        "cost": { "input": 0.66, "output": 1.98 }
+                    }
+                }
+            },
+            "zai": {
+                "models": {
+                    "glm-5.4": {
+                        "name": "GLM-5.4",
+                        "release_date": "2026-11-23",
+                        "cost": { "input": 1.4, "output": 4.4 }
+                    }
+                }
+            },
+            "stepfun": {
+                "models": {
+                    "step-5": {
+                        "name": "Step 5",
+                        "release_date": "2026-12-01",
+                        "cost": { "input": 0.9, "output": 3.6 }
+                    }
+                }
+            },
+            "minimax": {
+                "models": {
+                    "MiniMax-M4": {
+                        "name": "MiniMax-M4",
+                        "release_date": "2026-12-03",
+                        "cost": { "input": 0.3, "output": 1.2 }
+                    }
+                }
+            },
+            "xiaomi": {
+                "models": {
+                    "mimo-v2.6-pro": {
+                        "name": "MiMo-V2.6-Pro",
+                        "release_date": "2026-09-22",
+                        "cost": { "input": 0.4, "output": 1.6 }
+                    }
+                }
+            }
+        });
+
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let cat = parse_models_dev_json(&bytes, "2026-12-08 14:00:00".into(), 1796709600).unwrap();
+
+        let hy = cat.models.iter().find(|m| m.id == "hy-mt3-plus").unwrap();
+        assert_eq!(hy.provider, "腾讯混元");
+
+        let glm = cat.models.iter().find(|m| m.id == "glm-5.4").unwrap();
+        assert_eq!(glm.provider, "智谱 GLM");
+        assert_eq!((glm.price.input, glm.price.output), (1.4, 4.4));
+
+        let step = cat.models.iter().find(|m| m.id == "step-5").unwrap();
+        assert_eq!(step.provider, "阶跃 StepFun");
+        assert_eq!((step.price.input, step.price.output), (0.9, 3.6));
+
+        let mm = cat.models.iter().find(|m| m.id == "minimax-m4").unwrap();
+        assert_eq!(mm.provider, "MiniMax 海螺");
+        assert_eq!((mm.price.input, mm.price.output), (0.3, 1.2));
+
+        let mimo = cat.models.iter().find(|m| m.id == "mimo-v2.6-pro").unwrap();
+        assert_eq!(mimo.provider, "小米 MiMo");
+        assert_eq!((mimo.price.input, mimo.price.output), (0.4, 1.6));
+
+        assert!(!cat.models.iter().any(|m| m.id == "deepseek/deepseek-v4-pro"));
+    }
+
+    #[test]
+    fn test_cached_catalog_provider_sanitization() {
+        let poisoned = OnlinePricingCatalog {
+            source: "models.dev".into(),
+            updated_at: "2026-12-08 14:00:00".into(),
+            updated_ts: 1796709600,
+            models: vec![
+                CatalogModel {
+                    id: "glm-5.4".into(),
+                    provider: "腾讯混元".into(),
+                    price: ModelPrice {
+                        display_name: "GLM-5.4".into(),
+                        input: 1.4,
+                        output: 4.4,
+                        cache_read: 0.26,
+                        cache_write: 0.0,
+                    },
+                    release_date: Some("2026-11-23".into()),
+                    from_online: true,
+                    context_window: None,
+                },
+                CatalogModel {
+                    id: "step-5".into(),
+                    provider: "腾讯混元".into(),
+                    price: ModelPrice {
+                        display_name: "Step 5".into(),
+                        input: 1.0,
+                        output: 4.0,
+                        cache_read: 0.0,
+                        cache_write: 0.0,
+                    },
+                    release_date: Some("2026-12-01".into()),
+                    from_online: true,
+                    context_window: None,
+                },
+                CatalogModel {
+                    id: "minimax-m4".into(),
+                    provider: "腾讯混元".into(),
+                    price: ModelPrice {
+                        display_name: "MiniMax-M4".into(),
+                        input: 0.3,
+                        output: 1.2,
+                        cache_read: 0.0,
+                        cache_write: 0.0,
+                    },
+                    release_date: Some("2026-12-03".into()),
+                    from_online: true,
+                    context_window: None,
+                },
+                CatalogModel {
+                    id: "mimo-v2.6-pro".into(),
+                    provider: "腾讯混元".into(),
+                    price: ModelPrice {
+                        display_name: "MiMo-V2.6-Pro".into(),
+                        input: 0.4,
+                        output: 1.6,
+                        cache_read: 0.0,
+                        cache_write: 0.0,
+                    },
+                    release_date: Some("2026-09-22".into()),
+                    from_online: true,
+                    context_window: None,
+                },
+                CatalogModel {
+                    id: "deepseek/deepseek-v4-pro".into(),
+                    provider: "腾讯混元".into(),
+                    price: ModelPrice {
+                        display_name: "DeepSeek V4 Pro".into(),
+                        input: 0.66,
+                        output: 1.98,
+                        cache_read: 0.0,
+                        cache_write: 0.0,
+                    },
+                    release_date: Some("2026-08-13".into()),
+                    from_online: true,
+                    context_window: None,
+                },
+            ],
+        };
+
+        let store = CatalogStore::build(Some(&poisoned));
+        assert_eq!(store.merged_list.iter().find(|m| m.id == "glm-5.4").unwrap().provider, "智谱 GLM");
+        assert_eq!(store.merged_list.iter().find(|m| m.id == "step-5").unwrap().provider, "阶跃 StepFun");
+        assert_eq!(store.merged_list.iter().find(|m| m.id == "minimax-m4").unwrap().provider, "MiniMax 海螺");
+        assert_eq!(store.merged_list.iter().find(|m| m.id == "mimo-v2.6-pro").unwrap().provider, "小米 MiMo");
+        assert!(!store.merged_list.iter().any(|m| m.id == "deepseek/deepseek-v4-pro"));
     }
 }

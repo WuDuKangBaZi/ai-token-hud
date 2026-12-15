@@ -146,6 +146,11 @@ impl ToolSwitcher for QwenSwitcher {
             .or_else(|| env.and_then(|m| m.get("OPENAI_MODEL")?.as_str()))
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
+        let qwen_wire_api = first_provider
+            .and_then(|p| p.get("wireApi")?.as_str())
+            .filter(|s| s.trim().eq_ignore_ascii_case("responses"))
+            .map(|_| "responses".to_string())
+            .unwrap_or_default();
 
         let is_official = base_url.is_empty() && api_key.is_empty();
         let name = if is_official {
@@ -159,6 +164,7 @@ impl ToolSwitcher for QwenSwitcher {
         profile.model = model;
         profile.is_official = is_official;
         profile.source = "live".to_string();
+        profile.qwen_wire_api = qwen_wire_api;
         Some(profile)
     }
 
@@ -232,12 +238,21 @@ impl ToolSwitcher for QwenSwitcher {
                 } else {
                     profile.model.trim().to_string()
                 };
-                let provider_entry = serde_json::json!({
-                    "id": entry_id,
-                    "name": profile.name.trim(),
-                    "baseUrl": profile.base_url.trim(),
-                    "envKey": "OPENAI_API_KEY"
-                });
+                let mut provider_map = Map::new();
+                provider_map.insert("id".to_string(), Value::String(entry_id.clone()));
+                provider_map.insert("name".to_string(), Value::String(profile.name.trim().to_string()));
+                provider_map.insert(
+                    "baseUrl".to_string(),
+                    Value::String(profile.base_url.trim().to_string()),
+                );
+                provider_map.insert(
+                    "envKey".to_string(),
+                    Value::String("OPENAI_API_KEY".to_string()),
+                );
+                if profile.qwen_wire_api.trim().eq_ignore_ascii_case("responses") {
+                    provider_map.insert("wireApi".to_string(), Value::String("responses".to_string()));
+                }
+                let provider_entry = Value::Object(provider_map);
                 let mut arr = match mp.remove("openai") {
                     Some(Value::Array(v)) => v,
                     _ => Vec::new(),
@@ -309,6 +324,44 @@ mod tests {
         let parsed2: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!(parsed2["security"]["auth"]["selectedType"], "qwen-oauth");
         assert!(parsed2.get("env").is_none());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_qwen_responses_wire_api_roundtrip() {
+        let home = std::env::temp_dir().join(format!(
+            "ai_token_hud_qwen_resp_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join(".qwen")).unwrap();
+        let backup = home.join("_backup");
+        let settings = home.join(".qwen").join("settings.json");
+
+        let sw = QwenSwitcher;
+        let mut p_resp = ProviderProfile::new(SwitchTool::Qwen, "Resp Relay");
+        p_resp.base_url = "https://resp.example.com/v1".to_string();
+        p_resp.api_key = "sk-resp".to_string();
+        p_resp.model = "gpt-5.4".to_string();
+        p_resp.qwen_wire_api = "responses".to_string();
+        sw.apply_profile(&home, &backup, &p_resp).unwrap();
+
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(parsed["modelProviders"]["openai"][0]["wireApi"], "responses");
+
+        let captured = sw.capture_live_profile(&home).unwrap();
+        assert_eq!(captured.qwen_wire_api, "responses");
+
+        let mut p_chat = p_resp;
+        p_chat.qwen_wire_api.clear();
+        sw.apply_profile(&home, &backup, &p_chat).unwrap();
+
+        let parsed_chat: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert!(parsed_chat["modelProviders"]["openai"][0].get("wireApi").is_none());
+
+        let captured_chat = sw.capture_live_profile(&home).unwrap();
+        assert_eq!(captured_chat.qwen_wire_api, "");
 
         let _ = fs::remove_dir_all(&home);
     }

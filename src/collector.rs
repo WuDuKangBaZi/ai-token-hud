@@ -126,6 +126,13 @@ impl TokenCollector {
             "continue".to_string()
         } else if lower.contains("opencode") {
             "opencode".to_string()
+        } else if lower == "dsh"
+            || lower.contains("deepseek-harness")
+            || lower.contains("deepseek_harness")
+            || lower.contains("deepseek harness")
+            || lower.contains("deepseekharness")
+        {
+            "dsh".to_string()
         } else {
             lower
         }
@@ -499,5 +506,7 @@ mod tests {
 
         assert_eq!(TokenCollector::normalize_app_type("Gemini-CLI"), "gemini");
         assert_eq!(TokenCollector::normalize_app_type("qwen-code"), "qwen");
+        assert_eq!(TokenCollector::normalize_app_type("DeepSeek-Harness"), "dsh");
+        assert_eq!(TokenCollector::normalize_app_type("dsh"), "dsh");
     }
 }
