@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Release](https://img.shields.io/badge/Release-v0.4.0-0ea5e9?style=flat-square&logo=github)](https://github.com/WuDuKangBaZi/ai-token-hud/releases/tag/v0.4.0)
+[![Release](https://img.shields.io/badge/Release-v0.5.0-0ea5e9?style=flat-square&logo=github)](https://github.com/WuDuKangBaZi/ai-token-hud/releases/tag/v0.5.0)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange?style=flat-square&logo=rust)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20Desktop%20%7C%20Windows%2010%2F11-blue?style=flat-square&logo=linux)
 ![GUI](https://img.shields.io/badge/GUI-eframe%20%2F%20egui-purple?style=flat-square)
@@ -14,7 +14,7 @@
 实时监控 Claude Code、Codex、Antigravity、GitHub Copilot、Gemini 等 AI 编程工具的输出流速、当天花费、周期累计与缓存命中率。  
 基于操作系统原生文件事件驱动刷新（Linux `inotify` / Windows `ReadDirectoryChangesW`），空闲时零轮询、0% CPU 占用与极低磁盘 I/O，内存自动修剪至 ~15–30 MB。
 
-[前往 GitHub Releases 下载 v0.4.0 绿色免安装版](https://github.com/WuDuKangBaZi/ai-token-hud/releases/latest)
+[前往 GitHub Releases 下载 v0.5.0 绿色免安装版](https://github.com/WuDuKangBaZi/ai-token-hud/releases/latest)
 
 </div>
 
@@ -46,8 +46,8 @@
   - **共享接口中枢（Shared Keys）**：按三大基础协议（OpenAI 兼容 / Anthropic / Gemini）统一维护一份 API Key 与 Base URL，支持按工具差异覆盖（模型、端点选项等）、一键同步下发至多个已安装 CLI/Desktop 工具，并支持从既有预设和本机当前配置一键同步合并。
   - 支持 **9 大主流 AI 工具**：**Claude Code**（`~/.claude/settings.json`）、**OpenAI Codex CLI / Desktop**（`~/.codex/config.toml` + `auth.json`）、**Gemini CLI**（`~/.gemini/.env` + `settings.json`）、**OpenCode CLI / Desktop**（`opencode.json` + `auth.json`）、**Qwen Code（通义千问）**（`~/.qwen/settings.json`）、**Kimi Code（月之暗面）**（`~/.kimi-code/config.toml`）、**iFlow CLI（阿里心流）**（`~/.iflow/settings.json`）、**CodeBuddy / WorkBuddy（腾讯）**（`~/.codebuddy/settings.json` + `models.json`）以及 **OpenClaw**（`~/.openclaw/openclaw.json`）。
   - **双信号零子进程安装检测**：自动扫描可执行文件与核心配置文件，**未在本机安装的工具在工作台、Flyout 与系统托盘中自动隐藏**（已有预设无损保留）。
-  - 采用字段级无损合并（Codex / Kimi 基于 `toml_edit` 保留所有注释、插件/项目配置节与 ChatGPT OAuth `tokens`）与临时文件原子写入；首次修改自动备份初始配置至 `~/.ai-token-hud/switcher_backups/`，检测到 `127.0.0.1` / `localhost` 本地代理时主动预警。
-  - 内置 **DeepSeek / 智谱 GLM / Kimi / MiniMax / 阿里百炼 / 硅基流动** 国产大模型快捷模板，支持**一键只读导入** [CC Switch](https://github.com/farion1231/cc-switch)（`~/.cc-switch/cc-switch.db`）与 [Codex Plus Plus](https://github.com/BigPizzaV3/CodexPlusPlus)（`~/.codex-session-delete/settings.json`）已有渠道、捕获本机当前配置、新增/编辑页**自动拉取渠道模型列表**（兼容 `/v1/models` 与 `/v1beta/models`）、以及异步延迟测速。
+  - 采用字段级无损合并（Codex / Kimi 基于 `toml_edit` 保留所有注释、插件/项目配置节与 ChatGPT OAuth `tokens`，支持在保留 Codex 官方账户登录的同时通过 `experimental_bearer_token` 转发 API）与临时文件原子写入；首次修改自动备份初始配置至 `~/.ai-token-hud/switcher_backups/`，检测到 `127.0.0.1` / `localhost` 本地代理时主动预警。
+  - 内置 **DeepSeek / 智谱 GLM / Kimi / MiniMax / 阿里百炼 / 硅基流动** 国产大模型快捷模板，支持**一键只读导入** [CC Switch](https://github.com/farion1231/cc-switch)（`~/.cc-switch/cc-switch.db`）与 [Codex Plus Plus](https://github.com/BigPizzaV3/CodexPlusPlus)（`~/.codex-session-delete/settings.json`）已有渠道、捕获本机当前配置、新增/编辑页**自动拉取渠道模型列表**（兼容 `/v1/models` 与 `/v1beta/models`）、API 连通性测试、合规渠道余额查询与异步延迟测速；新增 DeepSeek Harness（DSH）与 Codex 后台临时子任务/子代理扫描支持。
   - **全入口一键切换**：可在 **工作台「渠道切换」页**、**HUD 展开面板「渠道切换」标签** 以及 **系统托盘右键「快速切换本地渠道」子菜单** 随时切换。
 - **GitHub Releases 自动更新与无缝自替换重启**：
   - 支持启动后台自动检查（含 6 小时冷却防限流）与手动检查更新，检测到新版本后在工作台侧边栏/顶部横幅及系统托盘温和提示（支持「立即更新」、「查看说明」、「跳过此版本」）。
@@ -79,7 +79,7 @@
 
 ### 独立统计与设置工作台
 
-双击横条、点击 `📅` / 滑块图标或右键托盘打开，共 **7 个选项卡**（支持 `--settings <序号>` 直达）：
+双击横条、点击 `📅` / 滑块图标或右键托盘打开，共 **8 个选项卡**（支持 `--settings <序号>` 直达）：
 
 | 序号 | 选项卡 | 核心功能 |
 | :--- | :--- | :--- |
@@ -89,7 +89,8 @@
 | 2 | **模型单价与汇率** | USD/CNY 汇率在线同步、在线模型目录同步（`models.dev` / OpenRouter）、筛选/行内修改/手动新增自定义模型 |
 | 3 | **外观与悬浮窗** | Modern Glass / Cyber OSD 预览切换、展示模式、`TOTAL` 范围、停靠位置、展开面板高度、DWM 模糊、点击穿透、全局快捷键、预算与会话健康预警阈值、开机自启动 |
 | 4 | **数据源与工具** | 采集驱动策略（智能自适应 / 强制 CC Switch / 强制原生扫描）、内核监听路径状态、已安装工具探测与显隐开关 |
-| 6 | **渠道切换** | **共享接口中枢（Shared Keys）一键多工具下发与自动合并**；自动检测已安装的 9 大国内外 CLI / Desktop 工具（隐藏未安装项），一键切换配置、导入 CC Switch / Codex++、国产模型快捷模板、自动获取模型与延迟测速 |
+| 6 | **渠道切换** | **共享接口中枢（Shared Keys）一键多工具下发与自动合并**；自动检测已安装的 9 大国内外 CLI / Desktop 工具（隐藏未安装项），一键切换配置、导入 CC Switch / Codex++、国产模型快捷模板、自动获取模型、API 连通性测试、余额查询与延迟测速 |
+| 7 | **省钱与效率诊断** | 基于历史记录的 **What-If 模型替换降本模拟器** 与效率诊断分析 |
 
 ---
 
